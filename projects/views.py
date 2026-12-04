@@ -160,7 +160,15 @@ _TINYMIST_PREVIEW_BRIDGE = """
       };
       wire.onmessage = event => { if (this.wire === wire) this.onmessage?.(event); };
       wire.onerror = event => { if (this.wire === wire) this.onerror?.(event); };
-      wire.onclose = event => { if (this.wire === wire) this.onclose?.(event); };
+      wire.onclose = event => {
+        if (this.wire !== wire) return;
+        if (event.code === 4503) {
+          this.wire = null;
+          window.parent.postMessage({ type: "smarttex-preview-capacity" }, window.location.origin);
+        } else {
+          this.onclose?.(event);
+        }
+      };
     }
 
     send(data) { if (this.readyState === NativeWebSocket.OPEN) this.wire.send(data); }
@@ -717,6 +725,12 @@ _TINYMIST_PREVIEW_BRIDGE = """
 
   debug("bridge ready");
   window.parent.postMessage({ type: "smarttex-preview-ready" }, window.location.origin);
+  const firstRender = new MutationObserver(() => {
+    if (!document.querySelector("svg.typst-doc")) return;
+    firstRender.disconnect();
+    window.parent.postMessage({ type: "smarttex-preview-rendered" }, window.location.origin);
+  });
+  firstRender.observe(document.documentElement, { childList: true, subtree: true });
 })();
 </script>
 """
@@ -3079,7 +3093,7 @@ def api_project_typst_preview(request: HttpRequest, project_id: int, subpath: st
     if not bool(getattr(settings, "TINYMIST_PREVIEW_ENABLED", True)):
         return JsonResponse({"detail": "Tinymist preview is disabled"}, status=404)
 
-    from .tinymist_preview_service import get_or_create_preview_session, restart_preview_session
+    from .tinymist_preview_service import PreviewCapacityError, get_or_create_preview_session, restart_preview_session
 
     try:
         session = async_to_sync(get_or_create_preview_session)(
@@ -3087,6 +3101,13 @@ def api_project_typst_preview(request: HttpRequest, project_id: int, subpath: st
             user.id,
             request.GET.get("theme"),
         )
+    except PreviewCapacityError:
+        if not subpath and "text/html" in request.headers.get("Accept", ""):
+            return HttpResponse(
+                '<!doctype html><script>window.parent.postMessage({type:"smarttex-preview-capacity"}, location.origin)</script>',
+                status=503,
+            )
+        return JsonResponse({"detail": "All live preview sessions are in use"}, status=503)
     except Exception as exc:
         return JsonResponse({"detail": f"Tinymist preview unavailable: {exc}"}, status=502)
 

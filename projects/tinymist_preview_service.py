@@ -24,6 +24,10 @@ _TINYMIST_STDERR_LEVEL_RE = re.compile(r"\b(TRACE|DEBUG|INFO|WARN|ERROR)\b")
 _TINYMIST_LISTEN_RE = re.compile(r"listening on http://127\.0\.0\.1:(?P<port>\d+)")
 
 
+class PreviewCapacityError(RuntimeError):
+    pass
+
+
 def _tinymist_bin() -> str:
     return str(getattr(settings, "TINYMIST_BIN", os.getenv("TINYMIST_BIN", "tinymist")) or "tinymist")
 
@@ -249,6 +253,10 @@ async def get_or_create_preview_session(project_id: int, user_id: int, invert_co
         )()
         if project is None:
             raise PermissionError(f"project {project_id} not accessible for user {user_id}")
+
+        limit = settings.TINYMIST_MAX_PREVIEW_SESSIONS
+        if limit and sum(current.is_alive() for current in _sessions.values()) >= limit:
+            raise PreviewCapacityError("All live preview sessions are in use")
 
         root = project_dir(project)
         main = root / main_source_filename(project)

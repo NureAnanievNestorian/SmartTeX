@@ -18,6 +18,7 @@ from asgiref.sync import sync_to_async
 from websockets import connect
 
 from .tinymist_ws import _user_id_from_scope
+from projects.tinymist_preview_service import PreviewCapacityError
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +127,10 @@ async def tinymist_preview_websocket(scope: dict[str, Any], receive, send) -> No
         await send({"type": "websocket.accept"})
         await send({"type": "websocket.close", "code": 4403})
         return
+    except PreviewCapacityError:
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.close", "code": 4503})
+        return
     except Exception as exc:
         logger.error(
             "tinymist preview ws: failed to start preview session project=%s user=%s: %s",
@@ -212,6 +217,10 @@ async def tinymist_preview_control_websocket(scope: dict[str, Any], receive, sen
     except PermissionError:
         await send({"type": "websocket.accept"})
         await send({"type": "websocket.close", "code": 4403})
+        return
+    except PreviewCapacityError:
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.close", "code": 4503})
         return
     except Exception as exc:
         logger.error(

@@ -47,6 +47,9 @@ let _previewAnnotationResolverEl = null;
 let _localPreviewRootUri = "";
 let _previewPaused = false;
 let _previewIdleTimer = null;
+let _previewWaitingForSlot = false;
+let _previewRetryTimer = null;
+let _previewResumeMemory = false;
 const PREVIEW_IDLE_MS = 30000;
 const PREVIEW_THEME_KEY = "smarttex.typst.previewTheme";
 const PREVIEW_FOLLOW_KEY = "smarttex.typst.previewFollowCursor";
@@ -142,15 +145,37 @@ function schedulePreviewPause() {
 }
 
 function useLivePreview() {
+  if (_previewRetryTimer) return;
   if (_previewPaused && !document.hidden) {
     _previewPaused = false;
     if (typstPreviewFrameEl?.contentWindow?.smarttexResumePreview?.()) {
+      _previewResumeMemory = true;
       connectPreviewControl();
     } else {
       refreshTypstPreview(true).catch(() => {});
     }
   }
   schedulePreviewPause();
+}
+
+function waitForPreviewSlot() {
+  if (_previewRetryTimer) return;
+  _previewPaused = Boolean(typstPreviewFrameEl?.contentDocument?.querySelector("svg.typst-doc"));
+  if (!_previewPaused) {
+    _previewWaitingForSlot = true;
+    applyPreviewModeUi();
+    if (s.pdfCurrentUrl && !s.pdfDoc) loadPdfViewer(s.pdfCurrentUrl).catch(() => {});
+  }
+  disconnectPreviewControl();
+  _previewRetryTimer = setTimeout(function retryWhenVisible() {
+    if (document.hidden) {
+      _previewRetryTimer = setTimeout(retryWhenVisible, 15000);
+      return;
+    }
+    _previewRetryTimer = null;
+    if (_previewPaused) useLivePreview();
+    else if (_previewWaitingForSlot) refreshTypstPreview(true).catch(() => {});
+  }, 15000);
 }
 
 function previewControlConnected() {
@@ -281,7 +306,7 @@ function applyPreviewSyncUi() {
 function applyPreviewModeUi() {
   const mode = s.previewMode || "pdf";
   const previewEnabled = typstPreviewEnabled();
-  const webModeActive = previewEnabled && mode === "web";
+  const webModeActive = previewEnabled && mode === "web" && !_previewWaitingForSlot;
   previewKindbarEl?.classList.toggle("visible", previewEnabled);
   previewKindWebBtn?.classList.toggle("active", previewEnabled && mode === "web");
   previewKindPdfBtn?.classList.toggle("active", false);
@@ -340,7 +365,8 @@ function disconnectPreviewControl() {
 }
 
 function connectPreviewControl() {
-  if (_previewPaused || !typstPreviewEnabled() || s.previewMode !== "web" || !cfg.projectId) return;
+  if (_previewPaused || _previewRetryTimer || (_previewWaitingForSlot && !_previewBridgeReady)
+      || !typstPreviewEnabled() || s.previewMode !== "web" || !cfg.projectId) return;
   if (_previewControlWs && (_previewControlWs.readyState === WebSocket.CONNECTING || _previewControlWs.readyState === WebSocket.OPEN)) {
     return;
   }
@@ -349,7 +375,10 @@ function connectPreviewControl() {
   previewDebug("control connect", { url: ws.url });
   ws.onopen = () => {
     previewDebug("control open");
-    schedulePreviewMemorySync();
+    if (_previewResumeMemory) {
+      _previewResumeMemory = false;
+      schedulePreviewMemorySync();
+    }
     if (s.typstPreviewFollowCursor && (!localRuntime.isLocalRuntimeActive() || _localPreviewRootUri)) {
       revealPreviewSelection(true);
     }
@@ -368,9 +397,13 @@ function connectPreviewControl() {
   ws.onerror = event => {
     previewDebug("control error", event);
   };
-  ws.onclose = () => {
+  ws.onclose = event => {
     previewDebug("control close");
     if (_previewControlWs === ws) _previewControlWs = null;
+    if (event.code === 4503) {
+      waitForPreviewSlot();
+      return;
+    }
     schedulePreviewControlReconnect();
   };
 }
@@ -496,7 +529,6 @@ export function initPreviewPanel() {
     typstPreviewWrapEl?.addEventListener("wheel", () => markPreviewUserInteraction(), { passive: true });
     typstPreviewWrapEl?.addEventListener("pointerdown", () => markPreviewUserInteraction(4000), { passive: true });
     typstPreviewFrameEl?.addEventListener("load", () => {
-      _previewBridgeReady = false;
       connectPreviewControl();
       setTimeout(() => revealPreviewSelection(true), 220);
       schedulePreviewPause();
@@ -848,6 +880,18 @@ function normalizeSourceFilename(value) {
 function onPreviewFrameMessage(event) {
   if (event.origin !== previewFrameOrigin() || event.source !== typstPreviewFrameEl?.contentWindow) return;
   const data = event.data || {};
+  if (data.type === "smarttex-preview-capacity") {
+    waitForPreviewSlot();
+    return;
+  }
+  if (data.type === "smarttex-preview-rendered" && _previewWaitingForSlot) {
+    clearTimeout(_previewRetryTimer);
+    _previewRetryTimer = null;
+    _previewWaitingForSlot = false;
+    applyPreviewModeUi();
+    connectPreviewControl();
+    return;
+  }
   if (data.type === "smarttex-preview-activity") {
     useLivePreview();
     return;
@@ -855,6 +899,7 @@ function onPreviewFrameMessage(event) {
   if (data.type === "smarttex-preview-ready") {
     _previewBridgeReady = true;
     if (data.rootUri) _localPreviewRootUri = String(data.rootUri || "");
+    connectPreviewControl();
     previewDebug("bridge ready");
     revealPreviewSelection(true);
     setTimeout(() => revealPreviewSelection(true), 280);
@@ -1149,7 +1194,7 @@ export async function loadPdfViewer(url) {
   const savedScroll = pdfCanvasContainer.scrollTop;
   const isFirstLoad = s.pdfDoc === null;
   s.pdfCurrentUrl = url;
-  if (typstPreviewEnabled() && s.previewMode === "web") {
+  if (typstPreviewEnabled() && s.previewMode === "web" && !_previewWaitingForSlot) {
     applyPreviewModeUi();
     return;
   }
