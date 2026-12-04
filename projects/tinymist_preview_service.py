@@ -17,6 +17,8 @@ from pathlib import Path
 
 from django.conf import settings
 
+from .preview_admission import PreviewAdmission
+
 logger = logging.getLogger(__name__)
 
 SESSION_IDLE_TIMEOUT: int = int(getattr(settings, "TINYMIST_SESSION_IDLE_TIMEOUT", 600))
@@ -221,6 +223,16 @@ class TinymistPreviewSession:
 
 _sessions: dict[tuple[int, int], TinymistPreviewSession] = {}
 _registry_lock: asyncio.Lock | None = None
+_admission = PreviewAdmission()
+
+
+def _free_preview_slots():
+    limit = settings.TINYMIST_MAX_PREVIEW_SESSIONS
+    return max(0, limit - sum(s.is_alive() for s in _sessions.values()))
+
+
+def _publish_preview_capacity():
+    _admission.publish(_free_preview_slots())
 
 
 def _lock() -> asyncio.Lock:
@@ -240,7 +252,8 @@ async def get_or_create_preview_session(project_id: int, user_id: int, invert_co
         if session and session.is_alive() and (next_invert is None or session.invert_colors == next_invert):
             session.touch()
             return session
-        if session and session.is_alive() and next_invert is not None and session.invert_colors != next_invert:
+        replacing_live_session = bool(session and session.is_alive())
+        if replacing_live_session:
             await session.stop()
 
         from asgiref.sync import sync_to_async
@@ -255,14 +268,24 @@ async def get_or_create_preview_session(project_id: int, user_id: int, invert_co
             raise PermissionError(f"project {project_id} not accessible for user {user_id}")
 
         limit = settings.TINYMIST_MAX_PREVIEW_SESSIONS
-        if limit and sum(current.is_alive() for current in _sessions.values()) >= limit:
-            raise PreviewCapacityError("All live preview sessions are in use")
+        if limit:
+            free = _free_preview_slots()
+            if settings.TINYMIST_PREVIEW_QUEUE_STATE and not replacing_live_session:
+                admitted = _admission.request(key, free)
+                if not admitted:
+                    _publish_preview_capacity()
+                    raise PreviewCapacityError("All live preview sessions are in use")
+            elif free == 0:
+                raise PreviewCapacityError("All live preview sessions are in use")
 
         root = project_dir(project)
         main = root / main_source_filename(project)
         session = TinymistPreviewSession(project_id, user_id, root, main, invert_colors=next_invert or "auto")
-        await session.start()
-        _sessions[key] = session
+        try:
+            await session.start()
+            _sessions[key] = session
+        finally:
+            _publish_preview_capacity()
         return session
 
 
@@ -307,6 +330,7 @@ async def reap_idle_preview_sessions() -> None:
             session.user_id,
         )
         await session.stop()
+    _publish_preview_capacity()
 
 
 async def release_preview_connection(session: TinymistPreviewSession) -> None:
@@ -322,3 +346,4 @@ async def release_preview_connection(session: TinymistPreviewSession) -> None:
             _sessions.pop(key)
             logger.info("tinymist preview: stopping disconnected session project=%s user=%s", *key)
             await session.stop()
+            _publish_preview_capacity()

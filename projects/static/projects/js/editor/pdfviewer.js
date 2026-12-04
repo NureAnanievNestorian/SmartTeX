@@ -52,6 +52,7 @@ let _previewWaitingForSlot = false;
 let _previewRetryTimer = null;
 let _previewResumeMemory = false;
 let _previewUpdating = false;
+let _previewCold = false;
 const PREVIEW_IDLE_MS = 30000;
 const PREVIEW_THEME_KEY = "smarttex.typst.previewTheme";
 const PREVIEW_FOLLOW_KEY = "smarttex.typst.previewFollowCursor";
@@ -177,11 +178,17 @@ function waitForPreviewSlot() {
       _previewRetryTimer = setTimeout(retryWhenVisible, 15000);
       return;
     }
-    _previewRetryTimer = null;
-    if (_previewPaused) useLivePreview();
-    else if (_previewWaitingForSlot) refreshTypstPreview(true).catch(() => {});
+    retryAvailablePreview();
   }, 15000);
   renderPreviewUpdate();
+}
+
+export function retryAvailablePreview() {
+  if (!_previewRetryTimer || document.hidden) return;
+  clearTimeout(_previewRetryTimer);
+  _previewRetryTimer = null;
+  if (_previewPaused) useLivePreview();
+  else if (_previewWaitingForSlot) refreshTypstPreview(true).catch(() => {});
 }
 
 function renderPreviewUpdate() {
@@ -324,10 +331,14 @@ function applyPreviewSyncUi() {
   previewSyncClickBtn?.classList.toggle("active", Boolean(s.typstPreviewClickSync));
 }
 
+function showingPdfWhileLiveLoads() {
+  return _previewWaitingForSlot || (_previewCold && Boolean(s.pdfCurrentUrl));
+}
+
 function applyPreviewModeUi() {
   const mode = s.previewMode || "pdf";
   const previewEnabled = typstPreviewEnabled();
-  const webModeActive = previewEnabled && mode === "web" && !_previewWaitingForSlot;
+  const webModeActive = previewEnabled && mode === "web" && !showingPdfWhileLiveLoads();
   previewKindbarEl?.classList.toggle("visible", previewEnabled);
   previewKindWebBtn?.classList.toggle("active", previewEnabled && mode === "web");
   previewKindPdfBtn?.classList.toggle("active", false);
@@ -618,6 +629,8 @@ export function togglePreviewClickSync() {
 export async function refreshTypstPreview(force = false) {
   if (!typstPreviewEnabled()) return;
   if (_previewRetryTimer && !localRuntime.isLocalRuntimeActive()) return;
+  _previewCold = !localRuntime.isLocalRuntimeActive()
+    && !typstPreviewFrameEl?.contentDocument?.querySelector("svg.typst-doc");
   _previewUpdating = true;
   _previewPaused = false;
   _previewBridgeReady = false;
@@ -909,12 +922,13 @@ function onPreviewFrameMessage(event) {
     return;
   }
   if (data.type === "smarttex-preview-rendered") {
-    const wasShowingPdf = _previewWaitingForSlot && s.pdfDoc;
+    const wasShowingPdf = showingPdfWhileLiveLoads() && s.pdfDoc;
     const pdfScrollRange = pdfCanvasContainer.scrollHeight - pdfCanvasContainer.clientHeight;
     const scrollFraction = wasShowingPdf && pdfScrollRange > 0 ? pdfCanvasContainer.scrollTop / pdfScrollRange : 0;
     clearTimeout(_previewRetryTimer);
     _previewRetryTimer = null;
     _previewUpdating = false;
+    _previewCold = false;
     _previewWaitingForSlot = false;
     applyPreviewModeUi();
     if (scrollFraction) {
@@ -1136,138 +1150,175 @@ function previewFrameOrigin() {
   }
 }
 
-export async function renderPdfPages(sizeOnly = false) {
-  if (!s.pdfDoc || s.pdfRendering) return;
-  s.pdfRendering = true;
-  const dpr = window.devicePixelRatio || 1;
-  const containerW = pdfCanvasContainer.clientWidth - 16;
-  const savedScroll = pdfCanvasContainer.scrollTop;
-  s.pdfViewports = [];
+let _pdfLayout = null;
+let _pdfRequestNumber = 0;
+let _pdfLoadingUrl = null;
+let _pdfLoadedUrl = null;
 
-  if (sizeOnly) {
-    for (let i = 1; i <= s.pdfDoc.numPages; i++) {
-      const page = await s.pdfDoc.getPage(i);
-      const base = page.getViewport({ scale: 1 });
-      const scale = Math.max(0.5, containerW / base.width);
-      const vp   = page.getViewport({ scale });
-      const vpHD = page.getViewport({ scale: scale * dpr });
-      s.pdfViewports.push(vp);
-      const wrap = pdfCanvasContainer.children[i - 1];
-      if (!wrap) break;
-      const canvas = wrap.querySelector("canvas");
-      if (!canvas) break;
-      wrap.dataset.scale = scale;
-      wrap.dataset.baseH = base.height;
-      canvas.width  = Math.round(vpHD.width);
-      canvas.height = Math.round(vpHD.height);
-      canvas.style.width  = Math.round(vp.width)  + "px";
-      canvas.style.height = Math.round(vp.height) + "px";
-      wrap.style.width  = Math.round(vp.width)  + "px";
-      wrap.style.height = Math.round(vp.height) + "px";
-      await page.render({ canvasContext: canvas.getContext("2d"), viewport: vpHD }).promise;
-    }
-    s.pdfRendering = false;
-    return;
+function attachPdfNavigation(canvas, wrap, pageNumber) {
+  canvas.addEventListener("click", async event => {
+    if (!s.supportsSynctex) return;
+    const scale = Number(wrap.dataset.scale);
+    const baseHeight = Number(wrap.dataset.baseH);
+    const rect = canvas.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / scale;
+    const y = baseHeight - (event.clientY - rect.top) / scale;
+    try {
+      const result = await api(`/api/projects/${cfg.projectId}/synctex/pdf/?page=${pageNumber}&x=${x.toFixed(4)}&y=${y.toFixed(4)}`);
+      if (!result.line) return;
+      jumpToLine(result.line);
+      const marker = document.createElement("div");
+      marker.className = "pdf-synctex-marker";
+      marker.style.left = (event.clientX - rect.left) + "px";
+      marker.style.top = (event.clientY - rect.top) + "px";
+      wrap.appendChild(marker);
+      setTimeout(() => marker.remove(), 1500);
+    } catch (_) {}
+  });
+}
+
+function releasePdfPage(state) {
+  state.renderTask?.cancel();
+  if (state.canvas) {
+    state.canvas.remove();
+    state.canvas.width = 0;
+    state.canvas.height = 0;
+    state.canvas = null;
   }
+}
 
-  const firstRender = !pdfCanvasContainer.firstElementChild;
-  const target = firstRender ? pdfCanvasContainer : document.createDocumentFragment();
-  for (let i = 1; i <= s.pdfDoc.numPages; i++) {
-    const page = await s.pdfDoc.getPage(i);
+async function paintPdfPage(layout, wrap, state) {
+  if (state.canvas || state.loading || !state.visible) return;
+  state.loading = true;
+  let cancelled = false;
+  try {
+    const page = await layout.doc.getPage(Number(wrap.dataset.page));
+    if (_pdfLayout !== layout || !state.visible) return;
     const base = page.getViewport({ scale: 1 });
-    const scale = Math.max(0.5, containerW / base.width);
-    const vp   = page.getViewport({ scale });
-    const vpHD = page.getViewport({ scale: scale * dpr });
-    s.pdfViewports.push(vp);
-
-    const wrap = document.createElement("div");
-    wrap.className = "pdf-page-wrap";
-    wrap.dataset.page = i;
+    const scale = Math.max(0.5, layout.width / base.width);
+    const viewport = page.getViewport({ scale });
+    const dpr = window.devicePixelRatio || 1;
+    const pixels = page.getViewport({ scale: scale * dpr });
     wrap.dataset.scale = scale;
     wrap.dataset.baseH = base.height;
-    wrap.style.width  = Math.round(vp.width)  + "px";
-    wrap.style.height = Math.round(vp.height) + "px";
+    wrap.style.width = Math.round(viewport.width) + "px";
+    wrap.style.height = Math.round(viewport.height) + "px";
 
     const canvas = document.createElement("canvas");
-    canvas.width  = Math.round(vpHD.width);
-    canvas.height = Math.round(vpHD.height);
-    canvas.style.width  = Math.round(vp.width)  + "px";
-    canvas.style.height = Math.round(vp.height) + "px";
-    wrap.appendChild(canvas);
-
-    canvas.addEventListener("click", async (e) => {
-      if (!s.supportsSynctex) return;
-      const curScale = parseFloat(wrap.dataset.scale);
-      const curBaseH = parseFloat(wrap.dataset.baseH);
-      const rect = canvas.getBoundingClientRect();
-      const pdfX = (e.clientX - rect.left) / curScale;
-      const pdfY = curBaseH - (e.clientY - rect.top) / curScale;
-      try {
-        const r = await api(`/api/projects/${cfg.projectId}/synctex/pdf/?page=${i}&x=${pdfX.toFixed(4)}&y=${pdfY.toFixed(4)}`);
-        if (r.line) {
-          jumpToLine(r.line);
-          const marker = document.createElement("div");
-          marker.className = "pdf-synctex-marker";
-          marker.style.left = (e.clientX - rect.left) + "px";
-          marker.style.top  = (e.clientY - rect.top) + "px";
-          wrap.appendChild(marker);
-          setTimeout(() => marker.remove(), 1500);
-        }
-      } catch (_) {}
-    });
-
-    await page.render({ canvasContext: canvas.getContext("2d"), viewport: vpHD }).promise;
-    target.appendChild(wrap);
+    canvas.width = Math.round(pixels.width);
+    canvas.height = Math.round(pixels.height);
+    canvas.style.width = wrap.style.width;
+    canvas.style.height = wrap.style.height;
+    state.canvas = canvas;
+    attachPdfNavigation(canvas, wrap, Number(wrap.dataset.page));
+    state.renderTask = page.render({ canvasContext: canvas.getContext("2d"), viewport: pixels });
+    await state.renderTask.promise;
+    if (_pdfLayout === layout && state.visible && state.canvas === canvas) wrap.appendChild(canvas);
+  } catch (error) {
+    releasePdfPage(state);
+    cancelled = error.name === "RenderingCancelledException";
+    if (!cancelled && _pdfLayout === layout) {
+      console.warn("Could not display PDF page", error);
+    }
+  } finally {
+    state.renderTask = null;
+    state.loading = false;
+    if (cancelled && _pdfLayout === layout && state.visible) paintPdfPage(layout, wrap, state);
   }
+}
 
-  if (!firstRender) {
-    pdfCanvasContainer.replaceChildren(target);
-    pdfCanvasContainer.scrollTop = savedScroll;
+export async function renderPdfPages(sizeOnly = false) {
+  const doc = s.pdfDoc;
+  const width = pdfCanvasContainer.clientWidth - 16;
+  if (!doc || width <= 0 || (sizeOnly && _pdfLayout?.doc === doc && _pdfLayout.width === width)) return;
+
+  const scrollFraction = pdfCanvasContainer.scrollTop / Math.max(1, pdfCanvasContainer.scrollHeight - pdfCanvasContainer.clientHeight);
+  const previous = _pdfLayout;
+  previous?.observer?.disconnect();
+  previous?.pages?.forEach(releasePdfPage);
+  const layout = { doc, width, pages: new Map(), observer: null };
+  _pdfLayout = layout;
+  const firstPage = await doc.getPage(1);
+  if (_pdfLayout !== layout) return;
+  const base = firstPage.getViewport({ scale: 1 });
+  const estimated = firstPage.getViewport({ scale: Math.max(0.5, width / base.width) });
+  const fragment = document.createDocumentFragment();
+  for (let number = 1; number <= doc.numPages; number++) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "pdf-page-wrap";
+    wrapper.dataset.page = number;
+    wrapper.style.width = Math.round(estimated.width) + "px";
+    wrapper.style.height = Math.round(estimated.height) + "px";
+    layout.pages.set(wrapper, { visible: false, canvas: null, renderTask: null, loading: false });
+    fragment.appendChild(wrapper);
   }
-  s.pdfRendering = false;
+  pdfCanvasContainer.replaceChildren(fragment);
+  pdfCanvasContainer.scrollTop = scrollFraction * (pdfCanvasContainer.scrollHeight - pdfCanvasContainer.clientHeight);
+  layout.observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const state = layout.pages.get(entry.target);
+      state.visible = entry.isIntersecting && pdfCanvasContainer.clientWidth > 0;
+      if (state.visible) paintPdfPage(layout, entry.target, state);
+      else releasePdfPage(state);
+    }
+  }, { root: pdfCanvasContainer, rootMargin: "650px 0px" });
+  for (const wrapper of layout.pages.keys()) layout.observer.observe(wrapper);
 }
 
 export async function loadPdfViewer(url) {
-  const savedScroll = pdfCanvasContainer.scrollTop;
-  const isFirstLoad = s.pdfDoc === null;
   s.pdfCurrentUrl = url;
   renderPreviewUpdate();
-  if (typstPreviewEnabled() && s.previewMode === "web" && !_previewWaitingForSlot) {
+  if (typstPreviewEnabled() && s.previewMode === "web") {
     applyPreviewModeUi();
+    if (!showingPdfWhileLiveLoads()) return;
+  }
+  if (_pdfLoadingUrl === url) return;
+  if (_pdfLoadedUrl === url && s.pdfDoc) {
+    await renderPdfPages(true);
     return;
   }
+  const request = ++_pdfRequestNumber;
+  _pdfLoadingUrl = url;
   pdfLoadingEl.style.display = "flex";
   pdfEmpty.style.display = "none";
   try {
-    const loadingTask = pdfjsLib.getDocument(url);
-    s.pdfDoc = await loadingTask.promise;
-    pdfLoadingEl.style.display = "none";
-    pdfPageInfo.textContent = `${s.pdfDoc.numPages} стор.`;
-    s.pdfRendering = false;
+    const task = pdfjsLib.getDocument({ url, disableStream: true, disableAutoFetch: true, rangeChunkSize: 262144 });
+    const doc = await task.promise;
+    if (request !== _pdfRequestNumber) {
+      await doc.destroy();
+      return;
+    }
+    const previous = s.pdfDoc;
+    s.pdfDoc = doc;
+    _pdfLoadedUrl = url;
+    pdfPageInfo.textContent = `${doc.numPages} стор.`;
     await renderPdfPages();
-    if (!isFirstLoad) pdfCanvasContainer.scrollTop = savedScroll;
+    await previous?.destroy();
   } catch (_) {
-    pdfLoadingEl.style.display = "none";
-    pdfEmpty.style.display = "flex";
+    if (request === _pdfRequestNumber && !s.pdfDoc) pdfEmpty.style.display = "flex";
+  } finally {
+    if (request === _pdfRequestNumber) {
+      _pdfLoadingUrl = null;
+      pdfLoadingEl.style.display = "none";
+    }
   }
 }
 
-// Update page indicator on scroll
 pdfCanvasContainer.addEventListener("scroll", () => {
-  if (!s.pdfDoc) return;
-  const scrollY = pdfCanvasContainer.scrollTop + pdfCanvasContainer.clientHeight / 2;
-  let cumH = 0;
-  for (let i = 0; i < s.pdfViewports.length; i++) {
-    cumH += (s.pdfViewports[i]?.height || 0) + 12;
-    if (scrollY <= cumH) {
-      pdfPageInfo.textContent = `${i + 1} / ${s.pdfDoc.numPages}`;
-      break;
-    }
+  if (!s.pdfDoc || !_pdfLayout?.pages.size) return;
+  const pages = pdfCanvasContainer.children;
+  const middle = pdfCanvasContainer.scrollTop + pdfCanvasContainer.clientHeight / 2;
+  let lo = 0;
+  let hi = pages.length - 1;
+  while (lo < hi) {
+    const pivot = (lo + hi) >> 1;
+    if (middle <= pages[pivot].offsetTop + pages[pivot].offsetHeight) hi = pivot;
+    else lo = pivot + 1;
   }
+  pdfPageInfo.textContent = `${lo + 1} / ${s.pdfDoc.numPages}`;
 });
 
-// Re-render on resize
 const pdfResizeObserver = new ResizeObserver(() => {
-  if (s.pdfDoc && !s.pdfRendering) renderPdfPages(true);
+  if (s.pdfDoc) renderPdfPages(true).catch(() => {});
 });
 pdfResizeObserver.observe(pdfCanvasContainer);

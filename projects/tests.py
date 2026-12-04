@@ -115,6 +115,32 @@ class ProjectTypstSupportTests(TestCase):
         updated.close()
         self.assertEqual(Client().get(url, HTTP_IF_NONE_MATCH=etag).status_code, 401)
 
+    def test_project_pdf_serves_authorized_byte_ranges(self) -> None:
+        project = Project.objects.create(owner=self.user, title="PDF range", markup_type=MarkupType.TYPST)
+        pdf = pdf_file_path(project)
+        pdf.parent.mkdir(parents=True)
+        pdf.write_bytes(b"0123456789")
+        url = f"/api/projects/{project.pk}/pdf/"
+        initial = self.client.head(url)
+        self.assertEqual(initial["Accept-Ranges"], "bytes")
+        self.assertEqual(initial["Content-Length"], "10")
+        for requested, expected, bounds in (
+            ("bytes=2-5", b"2345", "bytes 2-5/10"),
+            ("bytes=-3", b"789", "bytes 7-9/10"),
+            ("bytes=8-", b"89", "bytes 8-9/10"),
+        ):
+            response = self.client.get(url, HTTP_RANGE=requested, HTTP_IF_RANGE=initial["ETag"])
+            self.assertEqual(response.status_code, 206)
+            self.assertEqual(response["Content-Range"], bounds)
+            self.assertEqual(b"".join(response.streaming_content), expected)
+        failed = self.client.get(url, HTTP_RANGE="bytes=10-")
+        self.assertEqual(failed.status_code, 416)
+        self.assertEqual(failed["Content-Range"], "bytes */10")
+        full = self.client.get(url, HTTP_RANGE="bytes=2-5", HTTP_IF_RANGE='"old"')
+        self.assertEqual(full.status_code, 200)
+        self.assertEqual(b"".join(full.streaming_content), b"0123456789")
+        self.assertEqual(Client().get(url, HTTP_RANGE="bytes=2-5").status_code, 401)
+
     def test_create_project_with_typst_markup_uses_main_typ(self) -> None:
         response = self.client.post(
             "/api/projects/",

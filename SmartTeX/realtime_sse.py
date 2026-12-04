@@ -208,6 +208,8 @@ def _local_workspace_signature_for_owner(project_id: int, owner_id: int) -> dict
 
 
 async def sse_project_updates(scope: dict[str, Any], receive, send) -> None:
+    from projects.preview_admission import eligible_preview_ticket
+
     path = str(scope.get("path", ""))
     match = SSE_PROJECT_UPDATES_RE.match(path)
     if not match:
@@ -273,7 +275,12 @@ async def sse_project_updates(scope: dict[str, Any], receive, send) -> None:
     last_seen_compile = dict(compile_signature)
     last_seen_annotation = annotation_signature
     last_seen_local_workspace = dict(local_workspace_signature)
+    last_preview_ticket = None
     while True:
+        ticket = await asyncio.to_thread(eligible_preview_ticket, project_id, user_id)
+        if ticket is not None and ticket != last_preview_ticket:
+            await send_event({"type": "preview_available"})
+        last_preview_ticket = ticket
         try:
             event = await asyncio.wait_for(receive(), timeout=1.5)
             if event["type"] == "http.disconnect":

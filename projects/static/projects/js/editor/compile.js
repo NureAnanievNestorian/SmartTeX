@@ -19,6 +19,7 @@ const {
   refreshTypstPreviewFromProjectUpdate,
   refreshTypstPreviewStatus,
   syncPreviewMemoryFile,
+  retryAvailablePreview,
 } = pdfviewer;
 
 const openPdfLink = document.getElementById("open-pdf");
@@ -479,6 +480,10 @@ export function connectProjectUpdatesSse() {
     let data = null;
     try { data = JSON.parse(ev.data || "{}"); } catch (_) { return; }
     if (!data || typeof data !== "object") return;
+    if (data.type === "preview_available") {
+      retryAvailablePreview();
+      return;
+    }
     if (data.type === "connected") {
       s.lastSeenMcpVersionId = Number(data.latest_project_version_id || 0);
       applyLocalWorkspaceUpdate(data.local_workspace);

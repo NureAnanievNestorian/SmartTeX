@@ -16,7 +16,6 @@ from django.db import transaction
 from django.http import FileResponse, HttpRequest, HttpResponse, HttpResponseForbidden, HttpResponseNotFound, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
-from django.utils.cache import get_conditional_response
 from django.views.decorators.csrf import csrf_exempt, csrf_protect
 from django.views.decorators.http import require_GET, require_http_methods
 from asgiref.sync import async_to_sync
@@ -2827,7 +2826,7 @@ def api_project_plantuml(request: HttpRequest, project_id: int) -> JsonResponse:
 
 
 @csrf_exempt
-@require_GET
+@require_http_methods(["GET", "HEAD"])
 def api_project_pdf(request: HttpRequest, project_id: int):
     user = get_api_user(request)
     if not user:
@@ -2839,19 +2838,9 @@ def api_project_pdf(request: HttpRequest, project_id: int):
         pdf = path.open("rb")
     except FileNotFoundError:
         return HttpResponseNotFound("PDF not found")
-    stat = os.fstat(pdf.fileno())
-    response = FileResponse(
-        pdf,
-        content_type="application/pdf",
-        filename=project_pdf_download_name(project),
-    )
-    response["Cache-Control"] = "private, no-cache"
-    etag = f'W/"{project.id:x}-{stat.st_mtime_ns:x}-{stat.st_size:x}"'
-    response["ETag"] = etag
-    result = get_conditional_response(request, etag=etag, response=response)
-    if result is not response:
-        pdf.close()
-    return result
+    from .pdf_response import serve_pdf
+
+    return serve_pdf(request, pdf, project_pdf_download_name(project), project.id)
 
 
 @csrf_exempt
