@@ -14,6 +14,7 @@ from datetime import datetime, UTC, timedelta
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 from urllib.parse import quote
 from urllib.request import urlopen, Request
 
@@ -23,10 +24,13 @@ from SmartTeX.markup import MarkupType, source_filename_for_markup
 from SmartTeX.profiling import elapsed_ms, log_timing, measure_stage
 
 from .models import Project, ProjectVersion
+from .typst_worker import TypstWorkerUnavailable, compile_using_worker, native_compiler_command
 
 logger = logging.getLogger(__name__)
 
 COMPILE_SEMAPHORE = threading.BoundedSemaphore(value=max(1, int(getattr(settings, "COMPILE_CONCURRENCY", 1))))
+_PROJECT_COMPILE_LOCKS = WeakValueDictionary()
+_PROJECT_COMPILE_LOCKS_GUARD = threading.Lock()
 TEXT_EXTENSIONS = {".tex", ".typ", ".sty", ".cls", ".bib", ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".csl", ".puml"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp"}
 ALLOWED_UPLOAD_EXTENSIONS = TEXT_EXTENSIONS | IMAGE_EXTENSIONS | {".pdf"}
@@ -1950,15 +1954,7 @@ def build_compiler_cmd(
 
     if use_native_typst:
         timeout = int(getattr(settings, "TYPST_TIMEOUT_SECONDS", 60))
-        typst_bin = str(getattr(settings, "TYPST_BINARY", "typst")).strip() or "typst"
-        cmd: list[str] = [typst_bin, "compile", "--root", "."]
-        if fonts_dir:
-            cmd += ["--font-path", fonts_dir]
-        cmd += [src_filename, ".smarttex/main.pdf"]
-        env = os.environ.copy()
-        if packages_dir:
-            env["XDG_DATA_HOME"] = packages_dir
-        run_kwargs: dict = {"cwd": str(source_dir), "env": env}
+        cmd, run_kwargs = native_compiler_command(source_dir, src_filename)
     elif markup_type == MarkupType.TYPST:
         image = getattr(settings, "TYPST_DOCKER_IMAGE", "ghcr.io/typst/typst:latest")
         timeout = int(getattr(settings, "TYPST_TIMEOUT_SECONDS", 60))
@@ -2058,6 +2054,18 @@ def _project_compile_debug_header(
     return "\n".join(lines) + "\n"
 
 
+def compile_lock(project_id, using_worker):
+    if not using_worker:
+        return COMPILE_SEMAPHORE
+    # The worker serializes native compilers globally. Keep artifact operations
+    # for the same project serialized in the web process as well.
+    with _PROJECT_COMPILE_LOCKS_GUARD:
+        lock = _PROJECT_COMPILE_LOCKS.get(project_id)
+        if lock is None:
+            lock = _PROJECT_COMPILE_LOCKS[project_id] = threading.Lock()
+        return lock
+
+
 def compile_project(project: Project) -> CompileResult:
     if not settings.SMARTTEX_PROFILING:
         return _compile_project(project)
@@ -2150,6 +2158,7 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
     use_native_typst = project.markup_type == MarkupType.TYPST and bool(
         getattr(settings, "TYPST_USE_NATIVE", False)
     )
+    using_worker = use_native_typst and bool(settings.TYPST_WORKER_SOCKET)
     cmd, run_kwargs, timeout = build_compiler_cmd(
         project.markup_type, src_filename, workdir, docker_mount_source
     )
@@ -2170,12 +2179,9 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
         extra={"project_id": project.id, "main_file": src_filename, "workdir": str(workdir), "use_native_typst": use_native_typst},
     )
 
-    existing_pdf = pdf_file_path(project)
-    had_pdf_before = existing_pdf.exists()
-    pdf_mtime_before = existing_pdf.stat().st_mtime_ns if had_pdf_before else None
-
-    with measure_stage(timings, "queue_ms"):
-        acquired = COMPILE_SEMAPHORE.acquire(timeout=timeout)
+    lock = compile_lock(project.id, using_worker)
+    with measure_stage(timings, "project_queue_ms" if using_worker else "queue_ms"):
+        acquired = lock.acquire(timeout=timeout)
     if timings is not None:
         timings["queue_acquired"] = acquired
     if not acquired:
@@ -2184,15 +2190,21 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
         return CompileResult(status=Project.CompileStatus.ERROR, log=log_text)
 
     try:
-        with measure_stage(timings, "compiler_ms"):
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-                **run_kwargs,
-            )
+        existing_pdf = pdf_file_path(project)
+        had_pdf_before = existing_pdf.exists()
+        pdf_mtime_before = existing_pdf.stat().st_mtime_ns if had_pdf_before else None
+        with measure_stage(timings, "worker_roundtrip_ms" if using_worker else "compiler_ms"):
+            if using_worker:
+                proc = compile_using_worker(workdir, src_filename, cmd, timeout)
+            else:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                    **run_kwargs,
+                )
         compiler_output = (proc.stdout or "") + "\n" + (proc.stderr or "")
 
         pdf_exists_after = existing_pdf.exists()
@@ -2243,11 +2255,14 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
             diagnostics=_pre_compile_diagnostics(pre_compile_results) + parse_compile_diagnostics(project, log_text),
             compile_state="failed",
         )
-    except FileNotFoundError:
-        log_text = debug_header + (
-            "typst binary not found in PATH" if use_native_typst
-            else "Docker is not installed or unavailable in PATH"
-        )
+    except (FileNotFoundError, TypstWorkerUnavailable) as exc:
+        if isinstance(exc, TypstWorkerUnavailable):
+            message = str(exc)
+        elif use_native_typst:
+            message = "typst binary not found in PATH"
+        else:
+            message = "Docker is not installed or unavailable in PATH"
+        log_text = debug_header + message
         log_file_path(project).write_text(log_text, encoding="utf-8")
         return CompileResult(
             status=Project.CompileStatus.ERROR,
@@ -2266,7 +2281,7 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
             compile_state="failed",
         )
     finally:
-        COMPILE_SEMAPHORE.release()
+        lock.release()
 
 
 def is_source_too_large(content: str) -> bool:

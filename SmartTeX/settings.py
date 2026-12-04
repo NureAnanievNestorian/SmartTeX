@@ -189,6 +189,7 @@ TYPST_USE_NATIVE = os.getenv('TYPST_USE_NATIVE', 'false').lower() in {'1', 'true
 # Override with an absolute path when the binary is not on the server's PATH,
 # e.g. TYPST_BINARY=/opt/homebrew/bin/typst on macOS or /usr/local/bin/typst on Linux.
 TYPST_BINARY = os.getenv('TYPST_BINARY', 'typst').strip() or 'typst'
+TYPST_WORKER_SOCKET = os.getenv('TYPST_WORKER_SOCKET', '').strip()
 # Path to the tinymist binary (LSP server for Typst).
 # Override with an absolute path when tinymist is not on PATH,
 # e.g. TINYMIST_BIN=/usr/local/bin/tinymist

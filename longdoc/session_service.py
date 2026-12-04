@@ -34,17 +34,18 @@ from django.utils import timezone
 from SmartTeX.markup import MarkupType
 from projects.models import Project
 from projects.services import (
-    COMPILE_SEMAPHORE,
     _git_env,
     _git_executable,
     _run_project_git,
     _split_source_sections,
     build_compiler_cmd,
+    compile_lock,
     ensure_project_git_repo,
     main_source_filename,
     parse_compile_diagnostics,
     project_dir,
 )
+from projects.typst_worker import TypstWorkerUnavailable, compile_using_worker
 
 from .locks import ProjectLockedError, assert_not_locked, get_locking_session
 from .models import AIBatch, AIBatchChange, AISession, ChangeProposal, ProjectAnnotation, ProjectTask
@@ -572,7 +573,9 @@ def compile_session(session: AISession) -> dict[str, Any]:
         getattr(settings, "TYPST_USE_NATIVE", False)
     )
 
-    acquired = COMPILE_SEMAPHORE.acquire(timeout=timeout)
+    using_worker = use_native_typst and bool(settings.TYPST_WORKER_SOCKET)
+    lock = compile_lock(project.id, using_worker)
+    acquired = lock.acquire(timeout=timeout)
     if not acquired:
         msg = "Compilation queue timeout"
         session.compile_status = AISession.CompileStatus.ERROR
@@ -581,14 +584,17 @@ def compile_session(session: AISession) -> dict[str, Any]:
         return {"status": "error", "log": msg, "diagnostics": []}
 
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            **run_kwargs,
-        )
+        if using_worker:
+            proc = compile_using_worker(worktree, src_filename, cmd, timeout)
+        else:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                **run_kwargs,
+            )
         log_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
 
         compiled_pdf = worktree / ".smarttex" / "main.pdf"
@@ -636,8 +642,15 @@ def compile_session(session: AISession) -> dict[str, Any]:
         session.save(update_fields=["compile_status", "compile_log", "updated_at"])
         return {"status": "error", "log": msg, "diagnostics": []}
 
+    except TypstWorkerUnavailable as exc:
+        msg = str(exc)
+        session.compile_status = AISession.CompileStatus.ERROR
+        session.compile_log = msg
+        session.save(update_fields=["compile_status", "compile_log", "updated_at"])
+        return {"status": "error", "log": msg, "diagnostics": []}
+
     finally:
-        COMPILE_SEMAPHORE.release()
+        lock.release()
 
 
 def generate_diff(session: AISession) -> str:

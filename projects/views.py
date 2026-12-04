@@ -192,10 +192,14 @@ _TINYMIST_PREVIEW_BRIDGE = """
     previewSocket.connect(true);
     return true;
   };
-  for (const event of ["pointerdown", "wheel", "keydown", "touchstart"]) {
-    document.addEventListener(event, () => {
-      window.parent.postMessage({ type: "smarttex-preview-activity" }, window.location.origin);
-    }, { capture: true, passive: true });
+  const navigationKeys = new Set(["Enter", " ", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"]);
+  function reportPreviewActivity(event) {
+    if (event.type === "keydown" && !navigationKeys.has(event.key)) return;
+    window.parent.postMessage({ type: "smarttex-preview-activity" }, window.location.origin);
+  }
+  // Hover and pointer movement are local to the renderer.
+  for (const event of ["click", "wheel", "touchmove", "keydown"]) {
+    document.addEventListener(event, reportPreviewActivity, { capture: true, passive: true });
   }
 
   window.WebSocket = function(url, protocols) {

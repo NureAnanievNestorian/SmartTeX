@@ -18,6 +18,31 @@ services:
     container_name: smarttex-plantuml
     restart: unless-stopped
 
+  typst-worker:
+    image: ${SMARTTEX_IMAGE}
+    container_name: smarttex-typst-worker
+    restart: unless-stopped
+    environment:
+      TYPST_WORKER_SOCKET: /run/smarttex-compile/typst.sock
+      TYPST_BINARY: ${TYPST_BINARY:-typst}
+      TYPST_TIMEOUT_SECONDS: ${TYPST_TIMEOUT_SECONDS:-60}
+      TYPST_FONTS_DIR: ${TYPST_FONTS_DIR:-}
+      TYPST_PACKAGES_DIR: ${TYPST_PACKAGES_DIR-/opt/smarttex/typst-packages}
+      SMARTTEX_PROFILING: ${SMARTTEX_PROFILING:-false}
+    command: python -m projects.typst_worker
+    stop_grace_period: 75s
+    mem_limit: ${TYPST_WORKER_MEMORY_LIMIT:-1400m}
+    cpus: ${TYPST_WORKER_CPUS:-1.0}
+    volumes:
+      - typst_worker_socket:/run/smarttex-compile
+      - /opt/smarttex/media:/app/media
+      - /opt/smarttex/typst-packages:/opt/smarttex/typst-packages
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/smarttex-compile/typst.sock"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   web:
     image: ${SMARTTEX_IMAGE}
     container_name: smarttex-web
@@ -27,11 +52,14 @@ services:
         condition: service_healthy
       plantuml:
         condition: service_started
+      typst-worker:
+        condition: service_healthy
     env_file:
       - .env
     environment:
       PLANTUML_URL: http://plantuml:8080
       COMPILE_CONCURRENCY: ${COMPILE_CONCURRENCY:-1}
+      TYPST_WORKER_SOCKET: /run/smarttex-compile/typst.sock
       TINYMIST_LSP_ENABLED: ${TINYMIST_LSP_ENABLED:-true}
       TINYMIST_PREVIEW_ENABLED: ${TINYMIST_PREVIEW_ENABLED:-true}
       TINYMIST_LSP_AUTOSTART: ${TINYMIST_LSP_AUTOSTART:-false}
@@ -50,6 +78,7 @@ services:
       - /opt/smarttex/media:/app/media
       - "${DOCKER_SOCK_PATH:-/var/run/docker.sock}:/var/run/docker.sock"
       - /opt/smarttex/typst-packages:/opt/smarttex/typst-packages
+      - typst_worker_socket:/run/smarttex-compile
 
   mcp:
     image: ${SMARTTEX_IMAGE}
@@ -74,3 +103,4 @@ services:
 
 volumes:
   postgres_data:
+  typst_worker_socket:
