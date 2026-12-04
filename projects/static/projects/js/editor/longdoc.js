@@ -642,11 +642,8 @@ async function loadContextFiles() {
     s.longdoc.contextFiles = [];
     return;
   }
-  const payload = await api(`/api/projects/${cfg.projectId}/context-files/`, { method: "GET" });
-  const rows = payload.context_files || [];
-  s.longdoc.contextFiles = await Promise.all(rows.map(async row => (
-    await api(`/api/projects/${cfg.projectId}/context-files/${encodeURIComponent(row.filename)}/`, { method: "GET" })
-  )));
+  const payload = await api(`/api/projects/${cfg.projectId}/context-files/?include_content=true`, { method: "GET" });
+  s.longdoc.contextFiles = payload.context_files || [];
 }
 
 async function loadOutlineItems() {

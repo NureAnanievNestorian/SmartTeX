@@ -581,9 +581,7 @@ export function initStatusToggle(el, { setSaveHint } = {}) {
     else openPopover();
   });
 
-  fetchProjectLocalRuntime()
-    .catch(() => null)
-    .finally(() => refresh().catch(() => renderButton("error")));
+  refresh().catch(() => renderButton("error"));
 
   window.addEventListener(LOCAL_RUNTIME_CHANGED_EVENT, () => refresh().catch(() => null));
   window.setInterval(() => {

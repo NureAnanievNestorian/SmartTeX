@@ -524,8 +524,11 @@ def serialize_context_file(item: ProjectContextFile, *, include_content: bool = 
     return payload
 
 
-def list_context_files(project) -> list[dict[str, Any]]:
-    return [serialize_context_file(item) for item in sync_context_file_records(project)]
+def list_context_files(project, *, include_content: bool = False) -> list[dict[str, Any]]:
+    return [
+        serialize_context_file(item, include_content=include_content)
+        for item in sync_context_file_records(project)
+    ]
 
 
 def get_context_file(project, filename: str, *, include_content: bool = True) -> dict[str, Any]:

@@ -334,6 +334,12 @@ class LongdocPackage3Tests(TestCase):
         )
 
         self.assertEqual(create_response.status_code, 201)
+        list_url = f"/api/projects/{self.project.id}/context-files/"
+        files = self.client.get(list_url).json()["context_files"]
+        self.assertTrue(all("content" not in row for row in files))
+        with_content = self.client.get(list_url, {"include_content": "true"})
+        rows = {row["filename"]: row for row in with_content.json()["context_files"]}
+        self.assertEqual(rows["sources/interview-notes.md"]["content"], "# Notes\n\nInitial draft\n")
         detail_response = self.client.get(
             f"/api/projects/{self.project.id}/context-files/sources%2Finterview-notes.md/"
         )

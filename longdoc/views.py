@@ -281,7 +281,8 @@ def api_context_files(request: HttpRequest, project_id: int) -> JsonResponse:
             assert_longdoc_feature(project, "context_enabled")
         except Exception as exc:
             return _error_response(exc)
-        return JsonResponse({"context_files": list_context_files(project)})
+        include_content = request.GET.get("include_content", "").lower() in {"1", "true"}
+        return JsonResponse({"context_files": list_context_files(project, include_content=include_content)})
 
     body = _json_body(request)
     try:
