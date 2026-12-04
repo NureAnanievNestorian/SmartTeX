@@ -93,6 +93,28 @@ class ProjectTypstSupportTests(TestCase):
         for stage in ("pre_compile_ms", "queue_ms", "compiler_ms"):
             self.assertGreaterEqual(compile_event[stage], 0)
 
+    def test_project_pdf_cache_revalidates_for_the_owner(self) -> None:
+        project = Project.objects.create(owner=self.user, title="Cached PDF", markup_type=MarkupType.TYPST)
+        pdf = pdf_file_path(project)
+        pdf.parent.mkdir(parents=True, exist_ok=True)
+        pdf.write_bytes(b"%PDF-test")
+        url = f"/api/projects/{project.pk}/pdf/"
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("private", response["Cache-Control"])
+        etag = response["ETag"]
+        response.close()
+
+        cached = self.client.get(url, HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(cached.status_code, 304)
+        pdf.write_bytes(b"%PDF-updated")
+        updated = self.client.get(url, HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(updated.status_code, 200)
+        self.assertNotEqual(updated["ETag"], etag)
+        updated.close()
+        self.assertEqual(Client().get(url, HTTP_IF_NONE_MATCH=etag).status_code, 401)
+
     def test_create_project_with_typst_markup_uses_main_typ(self) -> None:
         response = self.client.post(
             "/api/projects/",

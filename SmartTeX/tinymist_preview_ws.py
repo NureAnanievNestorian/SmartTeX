@@ -105,6 +105,7 @@ async def tinymist_preview_websocket(scope: dict[str, Any], receive, send) -> No
         from projects.tinymist_preview_service import (
             get_latest_preview_session_for_user,
             get_or_create_preview_session,
+            release_preview_connection,
         )
 
         if project_id:
@@ -136,10 +137,10 @@ async def tinymist_preview_websocket(scope: dict[str, Any], receive, send) -> No
         await send({"type": "websocket.close", "code": 4500})
         return
 
-    await send({"type": "websocket.accept"})
-
+    session.connections += 1
     upstream_url = f"ws://127.0.0.1:{session.data_plane_port}/"
     try:
+        await send({"type": "websocket.accept"})
         upstream = await _connect_preview_upstream(
             upstream_url,
             f"http://127.0.0.1:{session.port}",
@@ -170,6 +171,7 @@ async def tinymist_preview_websocket(scope: dict[str, Any], receive, send) -> No
             exc,
         )
     finally:
+        await release_preview_connection(session)
         logger.info("tinymist preview ws: closing project=%s user=%s", project_id, user_id)
         try:
             await send({"type": "websocket.close", "code": 1000})
@@ -191,6 +193,7 @@ async def tinymist_preview_control_websocket(scope: dict[str, Any], receive, sen
         from projects.tinymist_preview_service import (
             get_latest_preview_session_for_user,
             get_or_create_preview_session,
+            release_preview_connection,
         )
 
         if project_id:
@@ -221,10 +224,10 @@ async def tinymist_preview_control_websocket(scope: dict[str, Any], receive, sen
         await send({"type": "websocket.close", "code": 4500})
         return
 
-    await send({"type": "websocket.accept"})
-
+    session.connections += 1
     upstream_url = f"ws://127.0.0.1:{session.control_plane_port}/"
     try:
+        await send({"type": "websocket.accept"})
         upstream = await _connect_preview_upstream(
             upstream_url,
             "vscode-webview://smarttex",
@@ -255,6 +258,7 @@ async def tinymist_preview_control_websocket(scope: dict[str, Any], receive, sen
             exc,
         )
     finally:
+        await release_preview_connection(session)
         logger.info("tinymist preview control ws: closing project=%s user=%s", project_id, user_id)
         try:
             await send({"type": "websocket.close", "code": 1000})

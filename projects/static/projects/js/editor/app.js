@@ -1205,15 +1205,15 @@ export async function loadVersions(reset = false) {
   }
 }
 
-export async function refreshLivePdfPreview(pdfUrl = null, pdfVer = null) {
-  const payload = pdfUrl ? {
+export async function refreshLivePdfPreview(pdfUrl = null, pdfVer = null, compilePayload = null) {
+  const payload = compilePayload ?? (pdfUrl ? {
     pdf_url: pdfUrl,
     pdf_version: pdfVer ?? Date.now(),
     log: "",
     diagnostics: [],
     compile_state: s.projectMeta?.last_status === "success" ? "synced" : "out_of_date",
     status: s.projectMeta?.last_status || "success",
-  } : await api(`/api/projects/${cfg.projectId}/compile/`, { method: "GET" });
+  } : await api(`/api/projects/${cfg.projectId}/compile/`, { method: "GET" }));
 
   setCompileState(payload.compile_state || "out_of_date", payload.status);
   updateCompileArtifacts(payload.log || "", payload);
@@ -1983,7 +1983,7 @@ export function initEditorApp() {
 
   const cd = await api(`/api/projects/${cfg.projectId}/compile/`, { method: "GET" });
   if (cd.log) { logEl.textContent = cd.log; openLog(); }
-  await refreshLivePdfPreview(cd.pdf_url || null, cd.pdf_version ?? null);
+  await refreshLivePdfPreview(cd.pdf_url || null, cd.pdf_version ?? null, cd);
 
   renderFileList();
   connectProjectUpdatesSse();

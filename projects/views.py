@@ -3,6 +3,7 @@ import base64
 import binascii
 import time
 import mimetypes
+import os
 import uuid
 import posixpath
 import urllib.error
@@ -15,6 +16,7 @@ from django.db import transaction
 from django.http import FileResponse, HttpRequest, HttpResponse, HttpResponseForbidden, HttpResponseNotFound, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
+from django.utils.cache import get_conditional_response
 from django.views.decorators.csrf import csrf_exempt, csrf_protect
 from django.views.decorators.http import require_GET, require_http_methods
 from asgiref.sync import async_to_sync
@@ -128,6 +130,66 @@ _TINYMIST_PREVIEW_BRIDGE = """
   }
 
   const NativeWebSocket = window.WebSocket;
+  let previewSocket = null;
+
+  // Keep the renderer and its viewport alive while the server connection sleeps.
+  class PreviewSocket {
+    constructor(url, protocols) {
+      this.url = url;
+      this.protocols = protocols;
+      this.dataType = "blob";
+      this.connect(false);
+    }
+
+    get readyState() { return this.wire?.readyState ?? NativeWebSocket.CLOSED; }
+    get binaryType() { return this.dataType; }
+    set binaryType(value) {
+      this.dataType = value;
+      if (this.wire) this.wire.binaryType = value;
+    }
+
+    connect(resuming) {
+      const wire = this.protocols === undefined
+        ? new NativeWebSocket(this.url) : new NativeWebSocket(this.url, this.protocols);
+      this.wire = wire;
+      wire.binaryType = this.dataType;
+      wire.onopen = () => {
+        if (this.wire !== wire) return;
+        if (resuming) wire.send("current");
+        else this.onopen?.({ target: this });
+      };
+      wire.onmessage = event => { if (this.wire === wire) this.onmessage?.(event); };
+      wire.onerror = event => { if (this.wire === wire) this.onerror?.(event); };
+      wire.onclose = event => { if (this.wire === wire) this.onclose?.(event); };
+    }
+
+    send(data) { if (this.readyState === NativeWebSocket.OPEN) this.wire.send(data); }
+    close(code, reason) { this.wire?.close(code, reason); }
+
+    suspend() {
+      if (this.readyState !== NativeWebSocket.OPEN) return false;
+      const wire = this.wire;
+      this.wire = null;
+      wire.close();
+      return true;
+    }
+  }
+
+  window.smarttexSuspendPreview = () => {
+    if (!document.querySelector("svg.typst-doc") || window.getSelection()?.toString()) return false;
+    return previewSocket?.suspend() ?? false;
+  };
+  window.smarttexResumePreview = () => {
+    if (!previewSocket || previewSocket.wire) return false;
+    previewSocket.connect(true);
+    return true;
+  };
+  for (const event of ["pointerdown", "wheel", "keydown", "touchstart"]) {
+    document.addEventListener(event, () => {
+      window.parent.postMessage({ type: "smarttex-preview-activity" }, window.location.origin);
+    }, { capture: true, passive: true });
+  }
+
   window.WebSocket = function(url, protocols) {
     try {
       const resolved = new URL(String(url), window.location.href);
@@ -143,6 +205,10 @@ _TINYMIST_PREVIEW_BRIDGE = """
         url = resolved.toString();
       }
       debug("patched websocket url", url);
+      if (resolved.pathname === "/ws/typst-preview/" && resolved.origin.replace(/^ws/, "http") === window.location.origin) {
+        previewSocket = new PreviewSocket(resolved.toString(), protocols);
+        return previewSocket;
+      }
     } catch (_) {}
     return protocols !== undefined ? new NativeWebSocket(url, protocols) : new NativeWebSocket(url);
   };
@@ -2752,14 +2818,23 @@ def api_project_pdf(request: HttpRequest, project_id: int):
 
     project = _project_with_owner(project_id, user)
     path = pdf_file_path(project)
-    if not path.exists():
+    try:
+        pdf = path.open("rb")
+    except FileNotFoundError:
         return HttpResponseNotFound("PDF not found")
-
-    return FileResponse(
-        open(path, "rb"),
+    stat = os.fstat(pdf.fileno())
+    response = FileResponse(
+        pdf,
         content_type="application/pdf",
         filename=project_pdf_download_name(project),
     )
+    response["Cache-Control"] = "private, no-cache"
+    etag = f'W/"{project.id:x}-{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+    response["ETag"] = etag
+    result = get_conditional_response(request, etag=etag, response=response)
+    if result is not response:
+        pdf.close()
+    return result
 
 
 @csrf_exempt

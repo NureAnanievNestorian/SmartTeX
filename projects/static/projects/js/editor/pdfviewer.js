@@ -45,6 +45,9 @@ let _previewUserInteractingUntil = 0;
 let _previewStatusEl = null;
 let _previewAnnotationResolverEl = null;
 let _localPreviewRootUri = "";
+let _previewPaused = false;
+let _previewIdleTimer = null;
+const PREVIEW_IDLE_MS = 30000;
 const PREVIEW_THEME_KEY = "smarttex.typst.previewTheme";
 const PREVIEW_FOLLOW_KEY = "smarttex.typst.previewFollowCursor";
 const PREVIEW_CLICK_KEY = "smarttex.typst.previewClickSync";
@@ -118,7 +121,36 @@ export function refreshTypstPreviewStatus() {
 
 export function markTypstPreviewEditing() {
   if (!typstPreviewEnabled() || s.previewMode !== "web") return;
+  useLivePreview();
   setPreviewStatus("");
+}
+
+function schedulePreviewPause() {
+  clearTimeout(_previewIdleTimer);
+  if (_previewPaused || s.previewMode !== "web" || !typstPreviewEnabled() || localRuntime.isLocalRuntimeActive()) return;
+  _previewIdleTimer = setTimeout(() => {
+    const frame = typstPreviewFrameEl?.contentWindow;
+    if (previewFrameOrigin() === window.location.origin && frame?.smarttexSuspendPreview?.()) {
+      _previewPaused = true;
+      disconnectPreviewControl();
+      clearTimeout(_previewRevealTimer);
+      clearTimeout(_previewMemorySyncTimer);
+      return;
+    }
+    schedulePreviewPause();
+  }, PREVIEW_IDLE_MS);
+}
+
+function useLivePreview() {
+  if (_previewPaused && !document.hidden) {
+    _previewPaused = false;
+    if (typstPreviewFrameEl?.contentWindow?.smarttexResumePreview?.()) {
+      connectPreviewControl();
+    } else {
+      refreshTypstPreview(true).catch(() => {});
+    }
+  }
+  schedulePreviewPause();
 }
 
 function previewControlConnected() {
@@ -285,6 +317,7 @@ function previewUserInteractionActive() {
 }
 
 function schedulePreviewControlReconnect() {
+  if (_previewPaused) return;
   clearTimeout(_previewControlReconnectTimer);
   _previewControlReconnectTimer = setTimeout(() => {
     if (typstPreviewEnabled() && s.previewMode === "web") connectPreviewControl();
@@ -307,7 +340,7 @@ function disconnectPreviewControl() {
 }
 
 function connectPreviewControl() {
-  if (!typstPreviewEnabled() || s.previewMode !== "web" || !cfg.projectId) return;
+  if (_previewPaused || !typstPreviewEnabled() || s.previewMode !== "web" || !cfg.projectId) return;
   if (_previewControlWs && (_previewControlWs.readyState === WebSocket.CONNECTING || _previewControlWs.readyState === WebSocket.OPEN)) {
     return;
   }
@@ -316,6 +349,7 @@ function connectPreviewControl() {
   previewDebug("control connect", { url: ws.url });
   ws.onopen = () => {
     previewDebug("control open");
+    schedulePreviewMemorySync();
     if (s.typstPreviewFollowCursor && (!localRuntime.isLocalRuntimeActive() || _localPreviewRootUri)) {
       revealPreviewSelection(true);
     }
@@ -455,13 +489,17 @@ export function initPreviewPanel() {
     previewThemeDarkBtn?.addEventListener("click", () => setPreviewTheme("dark"));
     previewSyncFollowBtn?.addEventListener("click", () => togglePreviewFollowCursor());
     previewSyncClickBtn?.addEventListener("click", () => togglePreviewClickSync());
-    previewSyncRevealBtn?.addEventListener("click", () => revealPreviewSelection(true));
+    previewSyncRevealBtn?.addEventListener("click", () => {
+      useLivePreview();
+      revealPreviewSelection(true);
+    });
     typstPreviewWrapEl?.addEventListener("wheel", () => markPreviewUserInteraction(), { passive: true });
     typstPreviewWrapEl?.addEventListener("pointerdown", () => markPreviewUserInteraction(4000), { passive: true });
     typstPreviewFrameEl?.addEventListener("load", () => {
       _previewBridgeReady = false;
       connectPreviewControl();
       setTimeout(() => revealPreviewSelection(true), 220);
+      schedulePreviewPause();
     });
     window.addEventListener(localRuntime.LOCAL_RUNTIME_CHANGED_EVENT, () => {
       disconnectPreviewControl();
@@ -525,6 +563,7 @@ export function togglePreviewClickSync() {
 
 export async function refreshTypstPreview(force = false) {
   if (!typstPreviewEnabled()) return;
+  _previewPaused = false;
   _previewBridgeReady = false;
   _localPreviewRootUri = "";
   if (force) _previewLastRevealKey = "";
@@ -565,6 +604,10 @@ async function restartTypstPreviewSessionForProjectUpdate() {
 
 export async function refreshTypstPreviewFromProjectUpdate() {
   if (!typstPreviewEnabled() || s.previewMode !== "web") return;
+  if (_previewPaused) {
+    useLivePreview();
+    return;
+  }
   try {
     await restartTypstPreviewSessionForProjectUpdate();
   } catch (err) {
@@ -803,8 +846,12 @@ function normalizeSourceFilename(value) {
 }
 
 function onPreviewFrameMessage(event) {
-  if (event.origin !== previewFrameOrigin()) return;
+  if (event.origin !== previewFrameOrigin() || event.source !== typstPreviewFrameEl?.contentWindow) return;
   const data = event.data || {};
+  if (data.type === "smarttex-preview-activity") {
+    useLivePreview();
+    return;
+  }
   if (data.type === "smarttex-preview-ready") {
     _previewBridgeReady = true;
     if (data.rootUri) _localPreviewRootUri = String(data.rootUri || "");

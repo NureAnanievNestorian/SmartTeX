@@ -86,6 +86,7 @@ class TinymistPreviewSession:
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr_task: asyncio.Task | None = None
         self._last_activity = time.monotonic()
+        self.connections = 0
         self._stderr_lines: deque[str] = deque(maxlen=40)
         self._data_plane_ready = asyncio.Event()
         self._control_plane_ready = asyncio.Event()
@@ -289,7 +290,7 @@ async def close_preview_session(project_id: int, user_id: int) -> None:
 
 async def reap_idle_preview_sessions() -> None:
     async with _lock():
-        expired = [k for k, s in list(_sessions.items()) if s.idle_seconds() > SESSION_IDLE_TIMEOUT]
+        expired = [k for k, s in _sessions.items() if not s.connections and s.idle_seconds() > SESSION_IDLE_TIMEOUT]
         sessions = [_sessions.pop(k) for k in expired]
     for session in sessions:
         logger.info(
@@ -298,3 +299,18 @@ async def reap_idle_preview_sessions() -> None:
             session.user_id,
         )
         await session.stop()
+
+
+async def release_preview_connection(session: TinymistPreviewSession) -> None:
+    session.connections -= 1
+    if session.connections:
+        return
+    session.touch()
+    # Allow a reload or the other plane to reconnect before stopping the sidecar.
+    await asyncio.sleep(1)
+    key = (session.project_id, session.user_id)
+    async with _lock():
+        if _sessions.get(key) is session and not session.connections:
+            _sessions.pop(key)
+            logger.info("tinymist preview: stopping disconnected session project=%s user=%s", *key)
+            await session.stop()
