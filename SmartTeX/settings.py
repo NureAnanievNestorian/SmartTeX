@@ -67,6 +67,10 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
+SMARTTEX_PROFILING = _env_bool('SMARTTEX_PROFILING', False)
+if SMARTTEX_PROFILING:
+    MIDDLEWARE.insert(0, 'SmartTeX.profiling.request_timing')
+
 ROOT_URLCONF = 'SmartTeX.urls'
 ASGI_APPLICATION = 'SmartTeX.asgi.application'
 
@@ -231,6 +235,11 @@ LOGGING = {
         'level': 'WARNING',
     },
     'loggers': {
+        'SmartTeX.profiling': {
+            'handlers': ['console'],
+            'level': 'INFO',
+            'propagate': False,
+        },
         'projects': {
             'handlers': ['console'],
             'level': 'INFO',

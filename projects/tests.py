@@ -11,7 +11,7 @@ from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.http import JsonResponse
-from django.test import Client, TestCase, override_settings
+from django.test import Client, TestCase, modify_settings, override_settings
 from django.utils import timezone
 
 from SmartTeX.markup import MarkupType
@@ -22,6 +22,7 @@ from projects.services import (
     analyze_typst_project_import,
     build_typst_citation_index,
     create_project_text_file,
+    pdf_file_path,
     list_project_assets,
     main_source_filename,
     parse_compile_diagnostics,
@@ -49,6 +50,48 @@ class ProjectTypstSupportTests(TestCase):
     def tearDown(self) -> None:
         self.settings_override.disable()
         super().tearDown()
+
+    @modify_settings(MIDDLEWARE={"prepend": "SmartTeX.profiling.request_timing"})
+    async def test_profiling_logs_route_without_request_path_or_query(self) -> None:
+        with self.assertLogs("SmartTeX.profiling", "INFO") as records:
+            response = await self.async_client.get("/api/projects/123/compile/?secret=private")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertTrue(response["Server-Timing"].startswith("smarttex;dur="))
+        timing = json.loads(records.records[0].getMessage().removeprefix("smarttex_timing "))
+        self.assertEqual(timing["request_id"], response["X-SmartTeX-Request-ID"])
+        self.assertEqual(timing["route"], "api/projects/<int:project_id>/compile/")
+        self.assertNotIn("private", records.output[0])
+
+    @override_settings(SMARTTEX_PROFILING=True, TYPST_USE_NATIVE=True, TYPST_BINARY="typst")
+    @modify_settings(MIDDLEWARE={"prepend": "SmartTeX.profiling.request_timing"})
+    def test_server_compile_reports_stages_with_http_request_id(self) -> None:
+        project = Project.objects.create(owner=self.user, title="Profiled", markup_type=MarkupType.TYPST)
+        source = source_file_path(project)
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("= Profiled document\n", encoding="utf-8")
+
+        def compile_typst(cmd, **kwargs):
+            if cmd[:2] == ["typst", "compile"]:
+                pdf_file_path(project).write_bytes(b"%PDF-test")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return original_run(cmd, **kwargs)
+
+        original_run = subprocess.run
+        with self.assertLogs("SmartTeX.profiling", "INFO") as records:
+            with patch("projects.services.subprocess.run", side_effect=compile_typst):
+                response = self.client.post(f"/api/projects/{project.pk}/compile/")
+
+        self.assertEqual(response.status_code, 200)
+        compile_event, http_event = [
+            json.loads(record.getMessage().removeprefix("smarttex_timing ")) for record in records.records
+        ]
+        self.assertEqual(compile_event["event"], "compile")
+        self.assertEqual(compile_event["status"], Project.CompileStatus.SUCCESS)
+        self.assertTrue(compile_event["queue_acquired"])
+        self.assertEqual(compile_event["request_id"], http_event["request_id"])
+        for stage in ("pre_compile_ms", "queue_ms", "compiler_ms"):
+            self.assertGreaterEqual(compile_event[stage], 0)
 
     def test_create_project_with_typst_markup_uses_main_typ(self) -> None:
         response = self.client.post(

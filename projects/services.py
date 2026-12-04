@@ -20,6 +20,7 @@ from urllib.request import urlopen, Request
 from django.conf import settings
 
 from SmartTeX.markup import MarkupType, source_filename_for_markup
+from SmartTeX.profiling import elapsed_ms, log_timing, measure_stage
 
 from .models import Project, ProjectVersion
 
@@ -2058,6 +2059,24 @@ def _project_compile_debug_header(
 
 
 def compile_project(project: Project) -> CompileResult:
+    if not settings.SMARTTEX_PROFILING:
+        return _compile_project(project)
+
+    timings = {}
+    started = time.perf_counter()
+    status = "exception"
+    try:
+        result = _compile_project(project, timings)
+        status = result.status
+        return result
+    finally:
+        log_timing(
+            "compile", project_id=project.id, markup=project.markup_type,
+            status=status, duration_ms=elapsed_ms(started), **timings,
+        )
+
+
+def _compile_project(project: Project, timings: dict | None = None) -> CompileResult:
     workdir = ensure_project_dir(project)
     input_file = source_file_path(project)
 
@@ -2086,7 +2105,8 @@ def compile_project(project: Project) -> CompileResult:
     from projects.pre_compile import run_pre_compile_jobs, PreCompileResult
     import projects.plantuml_job  # noqa: F401 — registers PlantUmlJob
     import projects.pdf_embed_job  # noqa: F401 — registers PdfEmbedJob
-    pre_compile_results = run_pre_compile_jobs(project)
+    with measure_stage(timings, "pre_compile_ms"):
+        pre_compile_results = run_pre_compile_jobs(project)
 
     def _pre_compile_diagnostics(results: list[PreCompileResult]) -> list[dict]:
         diags: list[dict] = []
@@ -2154,21 +2174,25 @@ def compile_project(project: Project) -> CompileResult:
     had_pdf_before = existing_pdf.exists()
     pdf_mtime_before = existing_pdf.stat().st_mtime_ns if had_pdf_before else None
 
-    acquired = COMPILE_SEMAPHORE.acquire(timeout=timeout)
+    with measure_stage(timings, "queue_ms"):
+        acquired = COMPILE_SEMAPHORE.acquire(timeout=timeout)
+    if timings is not None:
+        timings["queue_acquired"] = acquired
     if not acquired:
         log_text = debug_header + "Compilation queue timeout"
         log_file_path(project).write_text(log_text, encoding="utf-8", errors="ignore")
         return CompileResult(status=Project.CompileStatus.ERROR, log=log_text)
 
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            **run_kwargs,
-        )
+        with measure_stage(timings, "compiler_ms"):
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                **run_kwargs,
+            )
         compiler_output = (proc.stdout or "") + "\n" + (proc.stderr or "")
 
         pdf_exists_after = existing_pdf.exists()
