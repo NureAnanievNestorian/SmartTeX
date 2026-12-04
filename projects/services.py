@@ -2021,6 +2021,8 @@ def _project_compile_debug_header(
     cmd: list[str],
     timeout: int,
     use_native_typst: bool,
+    pdf_path: Path,
+    log_path: Path,
 ) -> str:
     try:
         visible_files = sorted(
@@ -2043,8 +2045,8 @@ def _project_compile_debug_header(
         f"input_size={input_file.stat().st_size if input_file.exists() else 0}",
         f"workdir={workdir}",
         f"docker_mount_source={docker_mount_source}",
-        f"pdf_path={pdf_file_path(project)}",
-        f"log_path={log_file_path(project)}",
+        f"pdf_path={pdf_path}",
+        f"log_path={log_path}",
         f"timeout={timeout}",
         f"use_native_typst={use_native_typst}",
         "workdir_files_sample=" + ", ".join(visible_files[:60]),
@@ -2066,15 +2068,20 @@ def compile_lock(project_id, using_worker):
         return lock
 
 
-def compile_project(project: Project) -> CompileResult:
+def compile_job_artifacts(project: Project, job_id: int) -> tuple[Path, Path]:
+    artifact = pdf_file_path(project).with_name(f"compile-{job_id}.pdf")
+    return artifact, artifact.with_suffix(".log")
+
+
+def compile_project(project: Project, *, job_id: int | None = None) -> CompileResult:
     if not settings.SMARTTEX_PROFILING:
-        return _compile_project(project)
+        return _compile_project(project, job_id=job_id)
 
     timings = {}
     started = time.perf_counter()
     status = "exception"
     try:
-        result = _compile_project(project, timings)
+        result = _compile_project(project, timings, job_id=job_id)
         status = result.status
         return result
     finally:
@@ -2084,9 +2091,10 @@ def compile_project(project: Project) -> CompileResult:
         )
 
 
-def _compile_project(project: Project, timings: dict | None = None) -> CompileResult:
+def _compile_project(project: Project, timings: dict | None = None, *, job_id: int | None = None) -> CompileResult:
     workdir = ensure_project_dir(project)
     input_file = source_file_path(project)
+    output_path, log_path = compile_job_artifacts(project, job_id) if job_id is not None else (pdf_file_path(project), log_file_path(project))
 
     if not input_file.exists():
         log_text = (
@@ -2100,8 +2108,8 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
             "=== compiler output ===\n"
             f"{input_file.name} not found"
         )
-        log_file_path(project).parent.mkdir(parents=True, exist_ok=True)
-        log_file_path(project).write_text(log_text, encoding="utf-8", errors="ignore")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(log_text, encoding="utf-8", errors="ignore")
         logger.warning("Project main file not found before compile", extra={"project_id": project.id, "main_file": main_source_filename(project), "input_file": str(input_file)})
         return CompileResult(
             status=Project.CompileStatus.ERROR,
@@ -2163,6 +2171,11 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
         project.markup_type, src_filename, workdir, docker_mount_source
     )
 
+    if job_id is not None:
+        if not using_worker:
+            raise RuntimeError("Background compile requires the native Typst worker")
+        cmd[-1] = output_path.relative_to(workdir).as_posix()
+
     debug_header = _project_compile_debug_header(
         project=project,
         workdir=workdir,
@@ -2172,6 +2185,8 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
         cmd=cmd,
         timeout=timeout,
         use_native_typst=use_native_typst,
+        pdf_path=output_path,
+        log_path=log_path,
     )
 
     logger.info(
@@ -2186,16 +2201,16 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
         timings["queue_acquired"] = acquired
     if not acquired:
         log_text = debug_header + "Compilation queue timeout"
-        log_file_path(project).write_text(log_text, encoding="utf-8", errors="ignore")
+        log_path.write_text(log_text, encoding="utf-8", errors="ignore")
         return CompileResult(status=Project.CompileStatus.ERROR, log=log_text)
 
     try:
-        existing_pdf = pdf_file_path(project)
+        existing_pdf = output_path
         had_pdf_before = existing_pdf.exists()
         pdf_mtime_before = existing_pdf.stat().st_mtime_ns if had_pdf_before else None
         with measure_stage(timings, "worker_roundtrip_ms" if using_worker else "compiler_ms"):
             if using_worker:
-                proc = compile_using_worker(workdir, src_filename, cmd, timeout)
+                proc = compile_using_worker(workdir, src_filename, cmd, timeout, output=cmd[-1])
             else:
                 proc = subprocess.run(
                     cmd,
@@ -2225,7 +2240,7 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
             f"pdf_size={existing_pdf.stat().st_size if pdf_exists_after else 0}\n"
         )
         log_text = debug_header + compiler_output + footer
-        log_file_path(project).write_text(log_text, encoding="utf-8", errors="ignore")
+        log_path.write_text(log_text, encoding="utf-8", errors="ignore")
 
         # Success when compiler exited cleanly with a PDF, or produced/updated PDF despite non-fatal issues.
         pre_diags = _pre_compile_diagnostics(pre_compile_results)
@@ -2248,7 +2263,7 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
         )
     except subprocess.TimeoutExpired:
         log_text = debug_header + f"Compilation timed out after {timeout} seconds"
-        log_file_path(project).write_text(log_text, encoding="utf-8")
+        log_path.write_text(log_text, encoding="utf-8")
         return CompileResult(
             status=Project.CompileStatus.ERROR,
             log=log_text,
@@ -2263,7 +2278,7 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
         else:
             message = "Docker is not installed or unavailable in PATH"
         log_text = debug_header + message
-        log_file_path(project).write_text(log_text, encoding="utf-8")
+        log_path.write_text(log_text, encoding="utf-8")
         return CompileResult(
             status=Project.CompileStatus.ERROR,
             log=log_text,
@@ -2272,7 +2287,7 @@ def _compile_project(project: Project, timings: dict | None = None) -> CompileRe
         )
     except Exception as exc:  # pragma: no cover
         log_text = debug_header + f"Unexpected error: {exc}"
-        log_file_path(project).write_text(log_text, encoding="utf-8", errors="ignore")
+        log_path.write_text(log_text, encoding="utf-8", errors="ignore")
         logger.exception("Unexpected compile failure", extra={"project_id": project.id})
         return CompileResult(
             status=Project.CompileStatus.ERROR,

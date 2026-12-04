@@ -113,15 +113,24 @@ def _latest_project_version_for_owner(project_id: int, owner_id: int) -> dict[st
 
 
 def _compile_signature_for_owner(project_id: int, owner_id: int) -> dict[str, Any] | None:
-    from projects.models import Project
+    from django.db.models import OuterRef, Subquery
+    from django.db.models.functions import JSONObject
+    from projects.compile_jobs import background_compile_enabled
+    from projects.models import Project, ServerCompileJob
     from projects.services import pdf_file_path
 
-    project = Project.objects.filter(id=project_id, owner_id=owner_id).only("id", "last_status").first()
+    projects = Project.objects.filter(id=project_id, owner_id=owner_id).only("id", "owner_id", "last_status")
+    if background_compile_enabled():
+        latest = ServerCompileJob.objects.filter(project_id=OuterRef("pk")).order_by("-id")
+        projects = projects.annotate(compile_job=Subquery(latest.annotate(
+            signature=JSONObject(job_id="id", job_status="status"),
+        ).values("signature")[:1]))
+    project = projects.first()
     if project is None:
         return None
     path = pdf_file_path(project)
     pdf_mtime = int(path.stat().st_mtime_ns) if path.exists() else 0
-    return {"status": str(project.last_status or ""), "pdf_mtime": pdf_mtime}
+    return {"status": str(project.last_status or ""), "pdf_mtime": pdf_mtime, "compile_job": getattr(project, "compile_job", None)}
 
 
 def _compile_event_for_owner(project_id: int, owner_id: int) -> dict[str, Any] | None:
@@ -256,6 +265,7 @@ async def sse_project_updates(scope: dict[str, Any], receive, send) -> None:
         "latest_project_version_source": latest_project["source"],
         "active_proposal": proposal_signature,
         "local_workspace": local_workspace_signature,
+        "compile_job": compile_signature.get("compile_job"),
     })
 
     last_seen_project = int(latest_project["id"])
@@ -279,10 +289,15 @@ async def sse_project_updates(scope: dict[str, Any], receive, send) -> None:
         if latest_project is None or proposal_signature is None or compile_signature is None or annotation_signature is None or local_workspace_signature is None:
             break
         if compile_signature != last_seen_compile:
+            job = compile_signature.get("compile_job")
+            if job and job != last_seen_compile.get("compile_job"):
+                await send_event({"type": "compile_job_updated", **job})
+            published = any(compile_signature.get(key) != last_seen_compile.get(key) for key in ("status", "pdf_mtime"))
             last_seen_compile = dict(compile_signature)
-            compile_event = await sync_to_async(_compile_event_for_owner)(project_id, user_id)
-            if compile_event is not None:
-                await send_event(compile_event)
+            if published:
+                compile_event = await sync_to_async(_compile_event_for_owner)(project_id, user_id)
+                if compile_event is not None:
+                    await send_event(compile_event)
         if int(latest_project["id"]) > last_seen_project:
             last_seen_project = int(latest_project["id"])
             await send_event({

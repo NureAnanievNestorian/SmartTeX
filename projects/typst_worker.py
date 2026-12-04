@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import socketserver
@@ -38,7 +39,7 @@ def native_compiler_command(workdir, source):
     return command, {"cwd": str(workdir), "env": env}
 
 
-def compile_using_worker(workdir, source, command, timeout):
+def compile_using_worker(workdir, source, command, timeout, *, output=None):
     submitted_at = time.monotonic()
     try:
         relative = workdir.resolve().relative_to(Path(settings.MEDIA_ROOT).resolve())
@@ -47,6 +48,7 @@ def compile_using_worker(workdir, source, command, timeout):
     request = {
         "workdir": relative.as_posix(),
         "source": source,
+        "output": output or ".smarttex/main.pdf",
         "submitted_at": submitted_at,
         "queue_deadline": submitted_at + timeout,
         "request_id": request_id.get(),
@@ -92,10 +94,13 @@ def _validated_paths(payload):
     if (not source.parts or source.is_absolute() or ".." in source.parts
             or not resolved.is_relative_to(workdir) or not resolved.is_file()):
         raise ValueError("The Typst source file is no longer available")
-    output = workdir / ".smarttex" / "main.pdf"
+    output_name = payload.get("output", ".smarttex/main.pdf")
+    if not re.fullmatch(r"\.smarttex/(main|compile-[0-9]+)\.pdf", output_name):
+        raise ValueError("Invalid Typst output path")
+    output = workdir / output_name
     if output.resolve() != output:
         raise ValueError("Invalid Typst output path")
-    return workdir, source.as_posix()
+    return workdir, source.as_posix(), output_name
 
 
 def _read_log(stream):
@@ -109,9 +114,9 @@ def _compile(payload):
     started = time.monotonic()
     if started >= float(payload["queue_deadline"]):
         return {"status": "unavailable", "message": "Compilation queue timeout"}
-    workdir, source = _validated_paths(payload)
+    workdir, source, output = _validated_paths(payload)
     command, options = native_compiler_command(workdir, source)
-    command[-2:-2] = ["--"]
+    command[-2:] = ["--", source, output]
     try:
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             proc = subprocess.run(command, stdout=stdout, stderr=stderr, timeout=settings.TYPST_TIMEOUT_SECONDS, **options)

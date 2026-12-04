@@ -222,6 +222,79 @@ export async function duplicateCurrentProject() {
 
 // ── Compile ───────────────────────────────────────────────────────────────────
 
+let _compileWatch = null;
+
+async function applyCompileResult(data, mode) {
+  setCompileState(data.compile_state || (data.status === "success" ? "synced" : "failed"), data.status);
+  if (logEl) logEl.textContent = data.log || "";
+  updateCompileArtifacts(data.log || "", data);
+  if (data.pdf_url) {
+    s.lastPdfVersion = data.pdf_version ?? Date.now();
+    if (openPdfLink) openPdfLink.href = data.pdf_url;
+    await loadPdfViewer(`${data.pdf_url}?t=${s.lastPdfVersion}`);
+    if (s.projectMeta?.markup_type === "typst" && getPreviewMode() === "web") {
+      resyncTypstPreview({ reveal: false });
+    }
+  } else if (!s.lastPdfVersion) {
+    pdfEmpty.style.display = "flex";
+  }
+  if (!shouldOpenCompileLog(mode)) {
+    setSaveHint(data.status === "success" ? "Typst: PDF оновлено" : "Typst: помилка компіляції",
+      data.status === "success" ? "saved" : "error");
+  }
+}
+
+function showCompileProgress(status) {
+  const queued = status === "queued";
+  setCompileState(queued ? "queued" : "compiling", "pending");
+  if (logEl) logEl.textContent = queued ? "Збірка у черзі…" : "Компіляція…";
+  if (!s.hasUnsavedChanges) setSaveHint(queued ? "Збірка у черзі…" : "Компіляція…", "saving");
+}
+
+function watchCompile(job, mode = "manual") {
+  clearTimeout(_compileWatch?.timer);
+  const watch = { id: job.job_id, generation: s.editGeneration, mode, pending: false, timer: null };
+  _compileWatch = watch;
+  showCompileProgress(job.job_status);
+  watch.timer = setTimeout(() => checkCompileJob(watch), 4000);
+}
+
+async function checkCompileJob(watch) {
+  if (_compileWatch !== watch || watch.pending) return;
+  clearTimeout(watch.timer);
+  watch.pending = true;
+  try {
+    const data = await api(`/api/projects/${cfg.projectId}/compile/?job_id=${watch.id}`, { method: "GET" });
+    if (_compileWatch !== watch) return;
+    if (data.job_status === "queued" || data.job_status === "running") {
+      showCompileProgress(data.job_status);
+      return;
+    }
+    _compileWatch = null;
+    if (data.job_status === "superseded" || watch.generation !== s.editGeneration || s.hasUnsavedChanges) {
+      setCompileState("out_of_date", "pending");
+      setSaveHint("Є новіші зміни", "");
+      return;
+    }
+    await applyCompileResult(data, watch.mode);
+  } catch (_) {
+    // SSE can recover independently, and a temporary API outage must not lose the job.
+  } finally {
+    watch.pending = false;
+    if (_compileWatch === watch) watch.timer = setTimeout(() => checkCompileJob(watch), 4000);
+  }
+}
+
+function handleCompileJobEvent(job) {
+  if (!job?.job_id) return;
+  const active = job.job_status === "queued" || job.job_status === "running";
+  if (!_compileWatch && active) watchCompile(job);
+  else if (job.job_id === _compileWatch?.id) {
+    if (active) showCompileProgress(job.job_status);
+    else checkCompileJob(_compileWatch);
+  }
+}
+
 export async function runCompile(mode = "manual") {
   if (cfg.sessionReview) {
     setSaveHint("Session review is read-only", "error");
@@ -240,29 +313,18 @@ export async function runCompile(mode = "manual") {
 
   try {
     await waitUntilSaveIdle();
-    await saveCurrentFile();
+    if (s.saving) throw new Error("Дочекайтеся завершення збереження.");
+    if (s.hasUnsavedChanges) await saveCurrentFile({ throwOnError: true });
+    if (s.hasUnsavedChanges) throw new Error("Збережіть зміни перед збіркою.");
     const useLocalRuntime = Boolean(s.projectMeta?.local_runtime?.enabled) && s.projectMeta?.markup_type === "typst";
     if (useLocalRuntime) {
       setSaveHint("Локальна компіляція…", "saving");
     }
-    const data = await api(`/api/projects/${cfg.projectId}/compile/`, { method: "POST" });
-    setCompileState(data.compile_state || (data.status === "success" ? "synced" : "failed"), data.status);
-    if (logEl) logEl.textContent = data.log || "";
-    updateCompileArtifacts(data.log || "", data);
-    if (data.pdf_url) {
-      s.lastPdfVersion = data.pdf_version ?? Date.now();
-      const url = `${data.pdf_url}?t=${s.lastPdfVersion}`;
-      if (openPdfLink) openPdfLink.href = data.pdf_url;
-      await loadPdfViewer(url);
-      if (s.projectMeta?.markup_type === "typst" && getPreviewMode() === "web") {
-        resyncTypstPreview({ reveal: false });
-      }
-    } else {
-      pdfEmpty.style.display = "flex";
-    }
-    if (!shouldOpenCompileLog(mode) && data.status === "success") {
-      setSaveHint("Typst: PDF оновлено", "saved");
-    }
+    const data = await api(`/api/projects/${cfg.projectId}/compile/`, {
+      method: "POST", body: JSON.stringify({ background: true }),
+    });
+    if (data.job_id) watchCompile(data, mode);
+    else await applyCompileResult(data, mode);
   } catch (err) {
     setCompileState("failed", "error");
     if (logEl) logEl.textContent = `Помилка: ${err.message}`;
@@ -389,8 +451,10 @@ async function handleProjectUpdate(source = "web") {
       await refreshTypstPreviewFromProjectUpdate();
       return;
     }
-    await main.refreshLivePdfPreview();
-    setSaveHint("Проєкт: стан оновлено", "saved");
+    if (!_compileWatch) {
+      await main.refreshLivePdfPreview();
+      setSaveHint("Проєкт: стан оновлено", "saved");
+    }
   } catch (err) {
     setSaveHint(`${label}: помилка оновлення: ${err.message}`, "error");
   }
@@ -418,6 +482,11 @@ export function connectProjectUpdatesSse() {
     if (data.type === "connected") {
       s.lastSeenMcpVersionId = Number(data.latest_project_version_id || 0);
       applyLocalWorkspaceUpdate(data.local_workspace);
+      handleCompileJobEvent(data.compile_job);
+      return;
+    }
+    if (data.type === "compile_job_updated") {
+      handleCompileJobEvent(data);
       return;
     }
     if (data.type === "local_workspace_updated") {
@@ -426,6 +495,7 @@ export function connectProjectUpdatesSse() {
       return;
     }
     if (data.type === "compile_updated") {
+      if (_compileWatch) return;
       setCompileState(data.compile_state || "out_of_date", data.status);
       updateCompileArtifacts(data.log || "", data);
       if (data.pdf_url && data.pdf_version && data.pdf_version !== s.lastPdfVersion) {

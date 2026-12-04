@@ -2183,41 +2183,30 @@ def api_project_compile(request: HttpRequest, project_id: int) -> JsonResponse:
 
     project = _project_with_owner(project_id, user)
 
+    from .compile_jobs import background_compile_enabled, enqueue_compile, job_status, record_project_compile
+    from .models import ServerCompileJob
+
     if request.method == "POST":
         if _local_runtime_project_enabled(project):
             source = (request.headers.get("X-Change-Source") or "web").strip().lower()
             return _wait_for_local_compile(project, user, source=source if source in {"web", "mcp", "api"} else "api")
 
+        if background_compile_enabled(project) and request.content_type == "application/json":
+            payload = _json_body(request)
+            if isinstance(payload, dict) and payload.get("background") is True:
+                return JsonResponse(job_status(enqueue_compile(project)), status=202)
+
         result = compile_project(project)
-        project.last_status = result.status
-        project.save(update_fields=["last_status", "updated_at"])
-        commit_info = commit_project_text_changes(
-            project,
-            summary="Compiled",
-            operation="compile",
-            source="web",
-            target_files=[],
-        )
-        if commit_info.commit_hash:
-            create_project_version(
-                project=project,
-                actor=user,
-                source="web",
-                operation="compile",
-                target=main_source_filename(project),
-                target_file=main_source_filename(project),
-                summary="Compiled",
-                before_content="",
-                after_content="",
-                snapshot_kind=ProjectVersion.SnapshotKind.TEXT,
-                event_payload={
-                    "git_commit": commit_info.commit_hash,
-                    "before_commit": commit_info.before_commit or "",
-                },
-                is_revertible=True,
-            )
+        record_project_compile(project, user, result.status)
         return JsonResponse(_compile_payload(project, status=project.last_status, log=result.log, request_mode="compile"))
 
+    if raw_job_id := request.GET.get("job_id"):
+        try:
+            compile_job_id = int(raw_job_id)
+        except ValueError:
+            return JsonResponse({"detail": "Invalid compile job ID"}, status=400)
+        job = get_object_or_404(ServerCompileJob, project=project, pk=compile_job_id)
+        return JsonResponse({**job.result, **job_status(job)}, headers={"Cache-Control": "no-store"})
     return JsonResponse(_compile_payload(project, status=project.last_status, log=read_compile_log(project), request_mode="read"))
 
 

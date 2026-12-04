@@ -21,6 +21,7 @@ from .tinymist_ws import tinymist_websocket
 
 django_asgi_app = get_asgi_application()
 _tinymist_reaper_task = None
+_compile_consumer_task = None
 
 
 async def _tinymist_reaper_loop():
@@ -50,7 +51,13 @@ def _ensure_tinymist_reaper_task():
 
 
 async def application(scope, receive, send):
+    global _compile_consumer_task
     _ensure_tinymist_reaper_task()
+    if settings.SMARTTEX_BACKGROUND_COMPILE and (_compile_consumer_task is None or _compile_consumer_task.done()):
+        from projects.compile_jobs import background_compile_enabled, consume_compile_jobs
+
+        if background_compile_enabled():
+            _compile_consumer_task = asyncio.create_task(consume_compile_jobs())
     if scope["type"] == "websocket":
         path = str(scope.get("path", ""))
         if path.startswith("/ws/projects/") and path.endswith("/tinymist/"):

@@ -103,6 +103,30 @@ class LocalCompileJob(models.Model):
         return f"Local compile job {self.id} for project {self.project_id}: {self.status}"
 
 
+class ServerCompileJob(models.Model):
+    class Status(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        RUNNING = "running", "Running"
+        SUCCESS = "success", "Success"
+        ERROR = "error", "Error"
+        SUPERSEDED = "superseded", "Superseded"
+
+    project = models.ForeignKey(Project, on_delete=models.CASCADE)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED, db_index=True)
+    source_updated_at = models.DateTimeField()
+    request_id = models.CharField(max_length=32, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True)
+    finished_at = models.DateTimeField(null=True)
+    result = models.JSONField(default=dict)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["project"], condition=models.Q(status="queued"), name="one_queued_server_compile"),
+            models.UniqueConstraint(fields=["project"], condition=models.Q(status="running"), name="one_running_server_compile"),
+        ]
+
+
 class ProjectVersion(models.Model):
     class SnapshotKind(models.TextChoices):
         TEXT = "text", "Text"
