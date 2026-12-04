@@ -158,7 +158,17 @@ _TINYMIST_PREVIEW_BRIDGE = """
         if (resuming) wire.send("current");
         else this.onopen?.({ target: this });
       };
-      wire.onmessage = event => { if (this.wire === wire) this.onmessage?.(event); };
+      wire.onmessage = event => {
+        if (this.wire !== wire) return;
+        this.onmessage?.(event);
+        if (resuming && event.data instanceof ArrayBuffer
+            && new TextDecoder().decode(event.data.slice(0, 8)) === "diff-v1,") {
+          resuming = false;
+          requestAnimationFrame(() => {
+            if (this.wire === wire) window.parent.postMessage({ type: "smarttex-preview-rendered" }, window.location.origin);
+          });
+        }
+      };
       wire.onerror = event => { if (this.wire === wire) this.onerror?.(event); };
       wire.onclose = event => {
         if (this.wire !== wire) return;

@@ -30,6 +30,7 @@ const previewSyncClickBtn = document.getElementById("preview-sync-click");
 const previewSyncRevealBtn = document.getElementById("preview-sync-reveal");
 const typstPreviewWrapEl = document.getElementById("typst-preview-wrap");
 const typstPreviewFrameEl= document.getElementById("typst-preview-frame");
+const previewUpdateEl = document.getElementById("preview-update");
 const openPdfLink        = document.getElementById("open-pdf");
 const refreshPdfBtn      = document.getElementById("refresh-pdf");
 let _previewUiInitialized = false;
@@ -50,6 +51,7 @@ let _previewIdleTimer = null;
 let _previewWaitingForSlot = false;
 let _previewRetryTimer = null;
 let _previewResumeMemory = false;
+let _previewUpdating = false;
 const PREVIEW_IDLE_MS = 30000;
 const PREVIEW_THEME_KEY = "smarttex.typst.previewTheme";
 const PREVIEW_FOLLOW_KEY = "smarttex.typst.previewFollowCursor";
@@ -148,6 +150,8 @@ function useLivePreview() {
   if (_previewRetryTimer) return;
   if (_previewPaused && !document.hidden) {
     _previewPaused = false;
+    _previewUpdating = true;
+    renderPreviewUpdate();
     if (typstPreviewFrameEl?.contentWindow?.smarttexResumePreview?.()) {
       _previewResumeMemory = true;
       connectPreviewControl();
@@ -160,6 +164,7 @@ function useLivePreview() {
 
 function waitForPreviewSlot() {
   if (_previewRetryTimer) return;
+  _previewUpdating = false;
   _previewPaused = Boolean(typstPreviewFrameEl?.contentDocument?.querySelector("svg.typst-doc"));
   if (!_previewPaused) {
     _previewWaitingForSlot = true;
@@ -176,6 +181,22 @@ function waitForPreviewSlot() {
     if (_previewPaused) useLivePreview();
     else if (_previewWaitingForSlot) refreshTypstPreview(true).catch(() => {});
   }, 15000);
+  renderPreviewUpdate();
+}
+
+function renderPreviewUpdate() {
+  if (!previewUpdateEl) return;
+  let text = "";
+  if (!localRuntime.isLocalRuntimeActive() && typstPreviewEnabled() && s.previewMode === "web") {
+    if (_previewRetryTimer || _previewWaitingForSlot) {
+      text = _previewPaused || s.pdfCurrentUrl
+        ? "Показуємо останній перегляд. Оновимо його автоматично."
+        : "Перегляд з’явиться автоматично. Можна продовжувати редагувати.";
+    } else if (_previewUpdating) {
+      text = "Оновлюємо перегляд…";
+    }
+  }
+  if (previewUpdateEl.textContent !== text) previewUpdateEl.textContent = text;
 }
 
 function previewControlConnected() {
@@ -331,6 +352,7 @@ function applyPreviewModeUi() {
   applyPreviewThemeUi();
   applyPreviewSyncUi();
   refreshTypstPreviewStatus();
+  renderPreviewUpdate();
 }
 
 function markPreviewUserInteraction(ms = 2500) {
@@ -595,6 +617,8 @@ export function togglePreviewClickSync() {
 
 export async function refreshTypstPreview(force = false) {
   if (!typstPreviewEnabled()) return;
+  if (_previewRetryTimer && !localRuntime.isLocalRuntimeActive()) return;
+  _previewUpdating = true;
   _previewPaused = false;
   _previewBridgeReady = false;
   _localPreviewRootUri = "";
@@ -884,11 +908,21 @@ function onPreviewFrameMessage(event) {
     waitForPreviewSlot();
     return;
   }
-  if (data.type === "smarttex-preview-rendered" && _previewWaitingForSlot) {
+  if (data.type === "smarttex-preview-rendered") {
+    const wasShowingPdf = _previewWaitingForSlot && s.pdfDoc;
+    const pdfScrollRange = pdfCanvasContainer.scrollHeight - pdfCanvasContainer.clientHeight;
+    const scrollFraction = wasShowingPdf && pdfScrollRange > 0 ? pdfCanvasContainer.scrollTop / pdfScrollRange : 0;
     clearTimeout(_previewRetryTimer);
     _previewRetryTimer = null;
+    _previewUpdating = false;
     _previewWaitingForSlot = false;
     applyPreviewModeUi();
+    if (scrollFraction) {
+      requestAnimationFrame(() => {
+        const live = typstPreviewFrameEl?.contentDocument?.getElementById("typst-container-main");
+        if (live) live.scrollTop = scrollFraction * (live.scrollHeight - live.clientHeight);
+      });
+    }
     connectPreviewControl();
     return;
   }
@@ -1136,7 +1170,8 @@ export async function renderPdfPages(sizeOnly = false) {
     return;
   }
 
-  const fragment = document.createDocumentFragment();
+  const firstRender = !pdfCanvasContainer.firstElementChild;
+  const target = firstRender ? pdfCanvasContainer : document.createDocumentFragment();
   for (let i = 1; i <= s.pdfDoc.numPages; i++) {
     const page = await s.pdfDoc.getPage(i);
     const base = page.getViewport({ scale: 1 });
@@ -1182,11 +1217,13 @@ export async function renderPdfPages(sizeOnly = false) {
     });
 
     await page.render({ canvasContext: canvas.getContext("2d"), viewport: vpHD }).promise;
-    fragment.appendChild(wrap);
+    target.appendChild(wrap);
   }
 
-  pdfCanvasContainer.replaceChildren(fragment);
-  pdfCanvasContainer.scrollTop = savedScroll;
+  if (!firstRender) {
+    pdfCanvasContainer.replaceChildren(target);
+    pdfCanvasContainer.scrollTop = savedScroll;
+  }
   s.pdfRendering = false;
 }
 
@@ -1194,6 +1231,7 @@ export async function loadPdfViewer(url) {
   const savedScroll = pdfCanvasContainer.scrollTop;
   const isFirstLoad = s.pdfDoc === null;
   s.pdfCurrentUrl = url;
+  renderPreviewUpdate();
   if (typstPreviewEnabled() && s.previewMode === "web" && !_previewWaitingForSlot) {
     applyPreviewModeUi();
     return;

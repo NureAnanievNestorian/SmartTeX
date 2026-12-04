@@ -16,6 +16,7 @@ os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'SmartTeX.settings')
 from django.conf import settings
 from django.core.asgi import get_asgi_application
 from .realtime_sse import sse_project_updates
+from .preview_proxy import is_preview_request, proxy_preview_http, proxy_preview_websocket
 from .tinymist_preview_ws import tinymist_preview_control_websocket, tinymist_preview_websocket
 from .tinymist_ws import tinymist_websocket
 
@@ -52,6 +53,20 @@ def _ensure_tinymist_reaper_task():
 
 async def application(scope, receive, send):
     global _compile_consumer_task
+    if scope["type"] in {"http", "websocket"}:
+        preview_request = is_preview_request(scope)
+        if settings.TINYMIST_PREVIEW_ONLY and not preview_request:
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            else:
+                status = 200 if scope["path"] == "/healthz" else 404
+                await send({"type": "http.response.start", "status": status, "headers": []})
+                await send({"type": "http.response.body", "body": b""})
+            return
+        if settings.TINYMIST_PREVIEW_SOCKET and preview_request:
+            proxy = proxy_preview_http if scope["type"] == "http" else proxy_preview_websocket
+            await proxy(scope, receive, send)
+            return
     _ensure_tinymist_reaper_task()
     if settings.SMARTTEX_BACKGROUND_COMPILE and (_compile_consumer_task is None or _compile_consumer_task.done()):
         from projects.compile_jobs import background_compile_enabled, consume_compile_jobs

@@ -43,6 +43,39 @@ services:
       timeout: 3s
       retries: 5
 
+  preview-worker:
+    image: ${SMARTTEX_IMAGE}
+    container_name: smarttex-preview-worker
+    restart: unless-stopped
+    init: true
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      TINYMIST_PREVIEW_ONLY: "true"
+      TINYMIST_PREVIEW_SOCKET: ""
+      TINYMIST_PREVIEW_ENABLED: ${TINYMIST_PREVIEW_ENABLED:-true}
+      TINYMIST_LSP_ENABLED: "false"
+      SMARTTEX_BACKGROUND_COMPILE: "false"
+      TINYMIST_MAX_PREVIEW_SESSIONS: ${TINYMIST_MAX_PREVIEW_SESSIONS:-2}
+    mem_limit: ${TINYMIST_WORKER_MEMORY_LIMIT:-2800m}
+    memswap_limit: ${TINYMIST_WORKER_MEMORY_LIMIT:-2800m}
+    cpus: ${TINYMIST_WORKER_CPUS:-1.0}
+    command: >-
+      sh -c "python -c 'from pathlib import Path; Path(\"/run/smarttex-preview/worker.sock\").unlink(missing_ok=True)'
+      && uvicorn SmartTeX.asgi:application --uds /run/smarttex-preview/worker.sock"
+    volumes:
+      - preview_worker_socket:/run/smarttex-preview
+      - /opt/smarttex/media:/app/media:ro
+      - /opt/smarttex/typst-packages:/opt/smarttex/typst-packages
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--unix-socket", "/run/smarttex-preview/worker.sock", "http://localhost/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
   web:
     image: ${SMARTTEX_IMAGE}
     container_name: smarttex-web
@@ -63,9 +96,9 @@ services:
       SMARTTEX_BACKGROUND_COMPILE: ${SMARTTEX_BACKGROUND_COMPILE:-true}
       TINYMIST_LSP_ENABLED: ${TINYMIST_LSP_ENABLED:-true}
       TINYMIST_PREVIEW_ENABLED: ${TINYMIST_PREVIEW_ENABLED:-true}
+      TINYMIST_PREVIEW_SOCKET: /run/smarttex-preview/worker.sock
       TINYMIST_LSP_AUTOSTART: ${TINYMIST_LSP_AUTOSTART:-false}
       TINYMIST_PREVIEW_AUTOSTART: ${TINYMIST_PREVIEW_AUTOSTART:-false}
-      TINYMIST_MAX_PREVIEW_SESSIONS: ${TINYMIST_MAX_PREVIEW_SESSIONS:-1}
       TINYMIST_API_SESSION_PERSIST: ${TINYMIST_API_SESSION_PERSIST:-false}
       TINYMIST_SESSION_IDLE_TIMEOUT: ${TINYMIST_SESSION_IDLE_TIMEOUT:-60}
       TINYMIST_CLOSE_ON_WS_DISCONNECT: ${TINYMIST_CLOSE_ON_WS_DISCONNECT:-true}
@@ -80,6 +113,7 @@ services:
       - "${DOCKER_SOCK_PATH:-/var/run/docker.sock}:/var/run/docker.sock"
       - /opt/smarttex/typst-packages:/opt/smarttex/typst-packages
       - typst_worker_socket:/run/smarttex-compile
+      - preview_worker_socket:/run/smarttex-preview
 
   mcp:
     image: ${SMARTTEX_IMAGE}
@@ -105,3 +139,4 @@ services:
 volumes:
   postgres_data:
   typst_worker_socket:
+  preview_worker_socket:

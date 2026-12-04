@@ -247,8 +247,8 @@ async function applyCompileResult(data, mode) {
 function showCompileProgress(status) {
   const queued = status === "queued";
   setCompileState(queued ? "queued" : "compiling", "pending");
-  if (logEl) logEl.textContent = queued ? "Збірка у черзі…" : "Компіляція…";
-  if (!s.hasUnsavedChanges) setSaveHint(queued ? "Збірка у черзі…" : "Компіляція…", "saving");
+  if (logEl) logEl.textContent = queued ? "Збірка почнеться автоматично." : "Компіляція…";
+  if (!s.hasUnsavedChanges) setSaveHint(queued ? "Збірку заплановано" : "Компіляція…", "saving");
 }
 
 function watchCompile(job, mode = "manual") {
