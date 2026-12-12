@@ -1,3 +1,5 @@
+import uuid
+
 from django.conf import settings
 from django.db import models
 
@@ -38,6 +40,11 @@ class Project(models.Model):
 
     def __str__(self) -> str:
         return f"{self.title} ({self.owner_id})"
+
+
+class ProjectShare(models.Model):
+    project = models.OneToOneField(Project, on_delete=models.CASCADE, related_name="share")
+    token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
 
 
 class ProjectLocalRuntime(models.Model):

@@ -1,0 +1,61 @@
+<dialog id="share-dialog" aria-labelledby="share-title" style="width:min(440px,90vw);border:1px solid var(--border);border-radius:10px;background:var(--surface);color:var(--text);padding:24px;box-shadow:var(--shadow)">
+  <form method="dialog" style="float:right"><button class="e-btn ghost" aria-label="Закрити">✕</button></form>
+  <h2 id="share-title" style="margin:0;font-size:18px">Поділитися проєктом</h2>
+  <p>Кожен із посиланням зможе переглядати збережені файли й PDF та створити власну копію. Редагувати оригінал можете лише ви.</p>
+  <p>Перед відкриттям доступу перевірте, чи немає приватних даних у файлах. Нотатки, контекст ШІ й історія залишаться приватними.</p>
+  <input id="share-url" aria-label="Посилання для перегляду" readonly hidden style="width:100%;margin-bottom:14px">
+  <div class="row">
+    <button class="e-btn primary" id="share-enable">Створити посилання</button>
+    <button class="e-btn primary" id="share-clipboard" hidden>Копіювати посилання</button>
+    <button class="e-btn ghost" id="share-revoke" hidden>Закрити доступ</button>
+  </div>
+  <div role="status" style="margin-top:10px"></div>
+</dialog>
+<style>
+  #share-dialog::backdrop { background:rgba(0,0,0,.55) }
+  #share-dialog [hidden] { display:none }
+  #share-dialog p { line-height:1.5; color:var(--text-2) }
+</style>
+<script>
+(() => {
+  const dialog = document.getElementById("share-dialog");
+  const link = dialog.querySelector("input");
+  const status = dialog.querySelector('[role="status"]');
+  const enable = document.getElementById("share-enable");
+  const revoke = document.getElementById("share-revoke");
+  const copy = document.getElementById("share-clipboard");
+  async function update(action) {
+    enable.hidden = revoke.hidden = copy.hidden = link.hidden = true;
+    status.textContent = "Зачекайте…";
+    try {
+      const response = await fetch("{% url 'projects:manage_share' project.id %}", action ? {
+        method: "POST", headers: {"X-CSRFToken": "{{ csrf_token }}"}, body: new URLSearchParams({action})
+      } : {});
+      if (!response.ok) throw new Error();
+      const {url} = await response.json();
+      link.value = url ? new URL(url, location.origin).href : "";
+      link.hidden = revoke.hidden = copy.hidden = !url;
+      enable.hidden = !!url;
+      status.textContent = url ? "Доступ лише для перегляду." : "Доступ за посиланням закрито.";
+    } catch {
+      status.textContent = "Не вдалося перевірити доступ. Відкрийте вікно ще раз.";
+    }
+  }
+  document.getElementById("menu-file-share").onclick = () => {
+    document.getElementById("file-menu").classList.remove("open");
+    dialog.showModal();
+    update();
+  };
+  enable.onclick = () => update("enable");
+  revoke.onclick = () => update("revoke");
+  copy.onclick = async () => {
+    link.select();
+    try {
+      await navigator.clipboard.writeText(link.value);
+      status.textContent = "Посилання скопійовано.";
+    } catch {
+      status.textContent = "Скопіюйте виділене посилання вручну.";
+    }
+  };
+})();
+</script>

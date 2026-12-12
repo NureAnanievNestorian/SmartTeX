@@ -1,0 +1,118 @@
+{% extends "projects/editor.html" %}
+{% load static %}
+{% block title %}{{ project.title }} — Лише перегляд | SmartTeX{% endblock %}
+{% block head %}
+{{ block.super }}
+<style>
+  .editor-shell :is(button:disabled, .e-file-toolbar label, [aria-disabled="true"]) {
+    opacity:.48; cursor:not-allowed; pointer-events:none;
+  }
+  #writing-assistant-badge, #status { display:none }
+  .editor-shell .e-proj-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  .editor-shell #wa-tab-btn:disabled, .editor-shell #annotation-rail-toggle:disabled,
+  .editor-shell #compile-btn:disabled, .editor-shell #sb-local-runtime:disabled {
+    background:var(--e-raised) !important; color:var(--e-text) !important;
+  }
+  .editor-shell .e-file-btn { padding:6px 12px; text-decoration:none }
+  .editor-shell .e-file-name { display:block; direction:rtl; text-align:left }
+  .editor-shell .e-file-name bdi { direction:ltr }
+  .editor-shell .e-file-btn svg { flex:none; margin-right:5px; color:var(--e-blue) }
+  .editor-shell .e-edtab { cursor:default }
+  .editor-shell iframe.shared-pdf { width:100%; height:100%; border:0 }
+  #cm-editor { overflow:auto }
+  #cm-editor .shared-source { white-space:pre-wrap; overflow-wrap:anywhere; padding:12px 16px 100px; font:14px/1.65 Menlo,monospace }
+  #cm-editor .cm-content { padding-bottom:96px }
+  #cm-editor img { max-width:100%; max-height:100%; display:block; margin:auto }
+  .share-dock {
+    position:fixed; bottom:calc(60px + env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%);
+    display:flex; align-items:center; gap:18px; width:max-content; max-width:calc(100vw - 20px);
+    z-index:100; background:var(--surface); border:1px solid var(--border); border-radius:15px;
+    box-shadow:0 6px 30px #0003,0 2px 5px #0001; padding:9px 9px 9px 18px;
+  }
+  .share-info { display:flex; gap:10px; align-items:center; font-size:14px; color:var(--text) }
+  .share-info small { display:block; color:var(--text-2); margin-top:3px; font-size:12px }
+  .share-dock .e-btn.primary { display:flex; gap:8px; align-items:center; justify-content:center; padding:12px 16px; border-radius:9px; font-size:14px; font-weight:600; text-decoration:none; height:auto }
+  .share-dock svg { flex:none }
+  @media(max-width:860px) {
+    header.top .wrap { flex-wrap:nowrap; align-items:center }
+    header.top .nav { width:auto; min-width:0; flex-wrap:nowrap }
+    .editor-shell { height:calc(100dvh - 56px); min-height:0 }
+    .editor-shell .e-title-side > .e-menu-wrap, #wa-tab-btn, #annotation-rail-toggle { display:none }
+    .editor-shell .e-actions { flex-wrap:nowrap; margin-top:4px }
+    .editor-shell .e-actions > :disabled, .editor-shell .e-actions [aria-disabled] { display:none }
+    .editor-shell .e-topbar { position:relative; padding-bottom:0 }
+    .editor-shell .e-actions { position:absolute; right:12px; top:3px; width:auto }
+    .editor-shell .e-title-group { padding-right:70px }
+    .editor-shell .e-statusbar { flex-wrap:nowrap; height:24px; min-height:24px }
+    .editor-shell .e-sb-right { display:none }
+    .editor-shell .e-sb-left { width:auto }
+    #cm-editor .cm-content { padding-bottom:140px }
+    .e-file-list, .e-outline { padding-bottom:105px }
+  }
+  @media(max-width:620px) {
+    .share-dock { flex-direction:column; padding:10px; gap:8px; bottom:calc(30px + env(safe-area-inset-bottom)) }
+    .share-info small { display:none }
+    .share-info svg { width:16px; height:16px }
+    .share-dock .e-btn.primary { padding:10px; font-size:13px }
+  }
+</style>
+{% endblock %}
+{% block content %}
+{{ block.super }}
+<div class="share-dock">
+  <div class="share-info">
+    <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M2 12Q12-4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+    <div><strong>Лише перегляд</strong><small>Щоб редагувати, створіть власну копію</small></div>
+  </div>
+  {% if request.user.is_authenticated %}
+    <form method="post" action="{% url 'projects:copy_shared' token %}" onsubmit="this.querySelector('button').disabled=true">
+      {% csrf_token %}
+      <button class="e-btn primary" type="submit">
+        <svg width="17" height="17" viewBox="0 0 20 20" stroke="currentColor" fill="none" stroke-width="1.6" aria-hidden="true"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M13 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h1"/></svg>
+        Скопіювати до моїх проєктів
+      </button>
+    </form>
+  {% else %}
+    <a class="e-btn primary" href="{% url 'login' %}?next={{ request.get_full_path|urlencode }}">Увійти, щоб створити копію</a>
+  {% endif %}
+</div>
+{% endblock %}
+{% block file_list %}
+  {% for name in names %}
+    <li class="e-file-row">
+      <a class="e-file-btn{% if selected == name %} active{% endif %}" href="?file={{ name|urlencode }}" title="{{ name }}">
+        <svg width="14" height="16" viewBox="0 0 16 18" fill="none" stroke="currentColor" aria-hidden="true"><path d="M2 1H9L14 6V17H2ZM9 1V6H14M5 10H11M5 13H10"/></svg>
+        <span class="e-file-name"><bdi>{{ name }}</bdi></span>{% if name == main %} ★{% endif %}
+      </a>
+    </li>
+  {% endfor %}
+{% endblock %}
+{% block outline_list %}
+  {% for section in sections %}
+    <li><button class="e-outline-btn e-ol-{{ section.level }}" data-line="{{ section.start_line }}">{{ section.title }}</button></li>
+  {% endfor %}
+{% endblock %}
+{% block editor_tabs %}
+  <span class="e-edtab active">{{ selected|default:"Файли відсутні" }}</span>
+{% endblock %}
+{% block source_view %}
+  {% if content != None %}
+    <div class="shared-source">{{ content }}</div>
+  {% elif is_image %}
+    <img src="?file={{ selected|urlencode }}&amp;raw" alt="{{ selected }}">
+  {% elif is_pdf %}
+    <iframe class="shared-pdf" title="{{ selected }}" src="?file={{ selected|urlencode }}&amp;raw"></iframe>
+  {% elif selected %}
+    <p><a href="?file={{ selected|urlencode }}&amp;raw" download>Завантажити файл</a></p>
+  {% endif %}
+{% endblock %}
+{% block pdf_view %}
+  {% if has_pdf %}
+    <iframe class="shared-pdf" title="Зібраний PDF" src="?preview#toolbar=0&amp;view=FitH"></iframe>
+  {% else %}
+    <div class="e-pdf-empty" style="display:flex">Власник ще не зібрав PDF</div>
+  {% endif %}
+{% endblock %}
+{% block scripts %}
+<script type="module" src="{% static 'projects/js/editor/shared.js' %}" data-file="{{ selected }}" data-lang="{{ project.get_markup_type_display }}" data-pdf="{{ has_pdf|yesno:'yes,no' }}" id="share-config"></script>
+{% endblock %}

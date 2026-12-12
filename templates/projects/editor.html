@@ -6579,6 +6579,7 @@
                             <button id="menu-file-save" class="e-menu-item" type="button" role="menuitem">Зберегти</button>
                             <button id="menu-file-close-tab" class="e-menu-item" type="button" role="menuitem">Закрити вкладку</button>
                             <div class="e-menu-separator"></div>
+                            <button id="menu-file-share" class="e-menu-item" type="button" role="menuitem">Поділитися за посиланням…</button>
                             <button id="menu-file-duplicate-project" class="e-menu-item" type="button" role="menuitem">Створити копію проєкту</button>
                         </div>
                     </div>
@@ -6741,7 +6742,7 @@
                         </div>
                         {% endif %}
                     </div>
-                    <ul id="file-list" class="e-file-list"></ul>
+                    <ul id="file-list" class="e-file-list">{% block file_list %}{% endblock %}</ul>
                 </div>
 
                 {% if not session_review %}
@@ -6794,7 +6795,7 @@
                         <span>Секції</span>
                         <button id="refresh-outline" class="e-sec-btn" type="button">↻</button>
                     </div>
-                    <ul id="outline-list" class="e-outline"></ul>
+                    <ul id="outline-list" class="e-outline">{% block outline_list %}{% endblock %}</ul>
                 </div>
                 <button class="e-side-opener" id="left-panel-open-btn" type="button" title="Відкрити ліву панель" aria-label="Відкрити ліву панель" data-rail-icon="right">
                     <svg viewBox="0 0 16 16" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -6828,7 +6829,7 @@
                 </div>
                 <!-- VS Code-style file tab bar -->
                 <div class="e-edtabbar-row">
-                    <div class="e-edtabbar" id="editor-tabbar"></div>
+                    <div class="e-edtabbar" id="editor-tabbar">{% block editor_tabs %}{% endblock %}</div>
                     <button id="wa-tab-btn" type="button" title="Письмовий асистент">
                         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><path d="M2 4h12M2 8h8M2 12h6"/></svg>
                         Письмовий асистент
@@ -6844,7 +6845,7 @@
                 </div>
                 <div class="e-editor-wrap" id="editor-wrap">
                     <div class="e-signature-help" id="signature-help"></div>
-                    <div id="cm-editor"></div>
+                    <div id="cm-editor">{% block source_view %}{% endblock %}</div>
                     <aside class="annotation-rail" id="annotation-rail" aria-label="Помітки документа"></aside>
                     <div class="e-drop-overlay">Перетягніть файли сюди</div>
                     <div class="e-readonly-overlay" id="readonly-overlay">
@@ -7064,6 +7065,7 @@
                     </div>
                 </div>
                 <div class="e-pdf-wrap">
+                    {% block pdf_view %}
                     <div id="preview-update" class="e-preview-update" role="status" aria-live="polite" aria-atomic="true"></div>
                     <div id="pdf-canvas-container"></div>
                     <div id="typst-preview-wrap" class="e-typst-preview-wrap">
@@ -7080,6 +7082,7 @@
                         </div>
                     </div>
                     <div id="pdf-loading" class="e-pdf-loading">Завантаження PDF…</div>
+                    {% endblock %}
                 </div>
                 <button class="e-side-opener" id="right-panel-open-btn" type="button" title="Відкрити праву панель" aria-label="Відкрити праву панель" data-rail-icon="left">
                     <svg viewBox="0 0 16 16" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -7222,6 +7225,7 @@
 {% endblock %}
 
 {% block scripts %}
+    {% if not session_review %}{% include "projects/share_dialog.html" %}{% endif %}
     {% load static %}
     <script>
         window.EDITOR_CONFIG = {
