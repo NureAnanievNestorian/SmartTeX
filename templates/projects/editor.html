@@ -3521,6 +3521,14 @@
             background: #232323;
         }
 
+        /* Firefox suspends rendering in display:none frames. Keep the viewport
+           laid out behind the PDF until Tinymist draws the first page. */
+        .e-typst-preview-wrap.preparing {
+            display: block;
+            opacity: 0;
+            pointer-events: none;
+        }
+
         .e-typst-preview-wrap.visible {
             display: block;
         }

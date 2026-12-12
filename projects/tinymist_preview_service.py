@@ -135,11 +135,14 @@ class TinymistPreviewSession:
               _wait_until_ready(self.port, self._data_plane_ready),
               _wait_until_ready(self.control_plane_port, self._control_plane_ready),
           )
-        except Exception as exc:
-          if self._proc and self._proc.returncode is not None:
-            tail = self.stderr_tail()
-            raise RuntimeError(f"Tinymist preview exited early ({self._proc.returncode}). {tail}".strip()) from exc
+        except BaseException as exc:
+          returncode = self._proc.returncode if self._proc else None
           tail = self.stderr_tail()
+          await self.stop()
+          if isinstance(exc, asyncio.CancelledError):
+            raise
+          if returncode is not None:
+            raise RuntimeError(f"Tinymist preview exited early ({returncode}). {tail}".strip()) from exc
           raise RuntimeError(f"Tinymist preview did not start in time. {tail}".strip()) from exc
         logger.info(
             "tinymist preview: ready project=%s user=%s port=%s",
@@ -303,33 +306,40 @@ async def restart_preview_session(project_id: int, user_id: int, invert_colors: 
     key = (project_id, user_id)
     async with _lock():
         session = _sessions.get(key)
-        if session is None:
-            session = await get_or_create_preview_session(project_id, user_id, invert_colors=invert_colors)
+        if session is not None:
+            session.invert_colors = _normalize_invert_colors(invert_colors or session.invert_colors)
+            try:
+                await session.restart()
+            except BaseException:
+                _sessions.pop(key, None)
+                _publish_preview_capacity()
+                raise
+            session.touch()
             return session
-        session.invert_colors = _normalize_invert_colors(invert_colors or session.invert_colors)
-    await session.restart()
-    return session
+    # Creation acquires the same non-reentrant registry lock.
+    return await get_or_create_preview_session(project_id, user_id, invert_colors=invert_colors)
 
 
 async def close_preview_session(project_id: int, user_id: int) -> None:
     key = (project_id, user_id)
     async with _lock():
         session = _sessions.pop(key, None)
-    if session:
-        await session.stop()
+        if session:
+            await session.stop()
+            _publish_preview_capacity()
 
 
 async def reap_idle_preview_sessions() -> None:
     async with _lock():
         expired = [k for k, s in _sessions.items() if not s.connections and s.idle_seconds() > SESSION_IDLE_TIMEOUT]
-        sessions = [_sessions.pop(k) for k in expired]
-    for session in sessions:
-        logger.info(
-            "tinymist preview: reaping idle session project=%s user=%s",
-            session.project_id,
-            session.user_id,
-        )
-        await session.stop()
+        for key in expired:
+            session = _sessions.pop(key)
+            logger.info(
+                "tinymist preview: reaping idle session project=%s user=%s",
+                session.project_id,
+                session.user_id,
+            )
+            await session.stop()
     _publish_preview_capacity()
 
 
